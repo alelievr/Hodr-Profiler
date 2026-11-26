@@ -1,0 +1,26 @@
+#version 460
+// Pointer-chase latency through the texture path with unfiltered texelFetch (TLD; HLSL Texture2D.Load).
+// RG32_UINT image: the 2x2 quad of a node holds the integer texel coords of the next node's quad.
+// Nodes: one per 8x8-texel block (512 B, one GOB) in the case's own region, see tex_coord().
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(binding = 0) uniform usampler2D img;
+// pc.start = packed coords (x | y << 16) of the first node, pc.a = layout seed,
+// pc.b = region width in blocks, pc.c = region origin in blocks (x | y << 16)
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint gid = gl_GlobalInvocationID.x;
+    uint nthreads = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint acc = 0u;
+    for (uint n = gid; n < pc.warm_n; n += nthreads) acc += texelFetch(img, ivec2(tex_coord(n, pc.a, pc.b, pc.c)), 0).x;
+    if (acc == 0x9E3779B9u) res[pc.slot * 8u + 5u] = acc;
+    if (pc.iters == 0u) return;
+    barrier();
+    if (lid != 0u) return;
+    uvec2 p = uvec2(pc.start & 0xffffu, pc.start >> 16);
+    uint64_t t0 = clockARB();
+    for (uint k = 0u; k < pc.iters; ++k) p = texelFetch(img, ivec2(p), 0).xy;
+    uint64_t t1 = clockARB();
+    write_result(t1 - t0, p.x | (p.y << 16), pc.iters);
+}

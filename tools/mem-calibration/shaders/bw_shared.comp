@@ -1,0 +1,45 @@
+#version 460
+// Shared-memory read bandwidth, many warps, 4 independent loads per thread per iteration.
+//   default : 128-bit loads, a warp reads 32 consecutive uvec4 (conflict-free, 4 wavefronts)
+//   -DU32   : 32-bit loads at a word stride of pc.b: stride 1 = conflict-free, stride S = S-way bank
+//             conflict (32 banks x 4 B), stride 32 = every lane in the same bank (32-way)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+#ifdef U32
+shared uint su[4096];  // 16 KB (6 workgroups of 256 fit per SM)
+#else
+shared uvec4 s4[1024];  // 16 KB
+#endif
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+#ifdef U32
+    for (uint w = lid; w < 4096u; w += 256u) su[w] = w * 2654435761u;
+    barrier();
+    uint a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+    uint base = lid * pc.b;
+    for (uint k = 0u; k < pc.iters; ++k) {
+        uint o = base + k;
+        a0 ^= su[o & 4095u];
+        a1 ^= su[(o + 1024u) & 4095u];  // +1024 words: same bank, not mergeable into a vector load
+        a2 ^= su[(o + 2048u) & 4095u];
+        a3 ^= su[(o + 3072u) & 4095u];
+    }
+    uint a = a0 ^ a1 ^ a2 ^ a3;
+    if (a == 0x9E3779B9u) res[pc.slot * 8u + 5u] = a;
+#else
+    for (uint w = lid; w < 1024u; w += 256u) s4[w] = uvec4(w, w * 3u, w * 5u, w * 7u);
+    barrier();
+    uvec4 a0 = uvec4(0u), a1 = uvec4(0u), a2 = uvec4(0u), a3 = uvec4(0u);
+    uint idx = lid;
+    for (uint k = 0u; k < pc.iters; ++k) {
+        a0 ^= s4[idx & 1023u];
+        a1 ^= s4[(idx + 256u) & 1023u];
+        a2 ^= s4[(idx + 512u) & 1023u];
+        a3 ^= s4[(idx + 768u) & 1023u];
+        idx += 1024u + 32u;
+    }
+    uvec4 a = a0 ^ a1 ^ a2 ^ a3;
+    if (a.x == 0x9E3779B9u && a.y == 0x7F4A7C15u) res[pc.slot * 8u + 5u] = a.z;
+#endif
+}

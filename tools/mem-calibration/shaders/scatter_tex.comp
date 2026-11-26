@@ -1,0 +1,38 @@
+#version 460
+// Builds texture chains: writes the 2x2 quad of node n with the coordinates of node perm[n]: the integer
+// quad origin (RG32_UINT) and the normalized quad-centre uv (RG32_SFLOAT). The node layout is the same
+// as tex_coord() in common.glsl (copied here because this kernel has its own push constants).
+layout(local_size_x = 256) in;
+layout(binding = 0, rg32ui) uniform writeonly uimage2D img_u;
+layout(binding = 1, rg32f) uniform writeonly image2D img_f;
+layout(std430, binding = 2) readonly buffer Perm { uint perm[]; };
+// which: 1 = uint image, 2 = float image
+layout(push_constant) uniform PC { uint n; uint seed; uint gw; uint origin; uint wh; uint which; uint p0; uint p1; } pc;
+
+uint quad_of(uint n, uint seed) {
+    uint h = (n * 0x9E3779B1u) ^ seed;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    return h & 15u;
+}
+uvec2 tex_coord(uint n) {
+    uint q = quad_of(n, pc.seed);
+    uint gx = (pc.origin & 0xffffu) + n % pc.gw, gy = (pc.origin >> 16) + n / pc.gw;
+    return uvec2(gx * 8u + 2u * (q & 3u), gy * 8u + 2u * (q >> 2));
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint nthreads = gl_NumWorkGroups.x * 256u;
+    vec2 size = vec2(pc.wh & 0xffffu, pc.wh >> 16);
+    for (uint n = gid; n < pc.n; n += nthreads) {
+        uvec2 o = tex_coord(n), t = tex_coord(perm[n]);
+        vec2 uv = (vec2(t) + 1.0) / size;
+        for (uint q = 0u; q < 4u; ++q) {
+            ivec2 c = ivec2(o + uvec2(q & 1u, q >> 1));
+            if ((pc.which & 1u) != 0u) imageStore(img_u, c, uvec4(t, 0u, 0u));
+            if ((pc.which & 2u) != 0u) imageStore(img_f, c, vec4(uv, 0.0, 0.0));
+        }
+    }
+}

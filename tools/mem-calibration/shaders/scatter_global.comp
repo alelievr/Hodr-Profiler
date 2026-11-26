@@ -1,0 +1,13 @@
+#version 460
+// Builds a global chain on the GPU: node n of a case lives at line first_line + n, word `slot`, and
+// stores the word index of node perm[n] (perm = next-node table from a CPU Sattolo cycle).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Chain { uint next[]; };
+layout(std430, binding = 1) readonly buffer Perm { uint perm[]; };
+layout(push_constant) uniform PC { uint n; uint slot; uint first_line; uint pad; } pc;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint nthreads = gl_NumWorkGroups.x * 256u;
+    for (uint n = gid; n < pc.n; n += nthreads)
+        next[(pc.first_line + n) * 32u + pc.slot] = (pc.first_line + perm[n]) * 32u + pc.slot;
+}

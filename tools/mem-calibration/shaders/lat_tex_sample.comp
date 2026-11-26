@@ -1,0 +1,29 @@
+#version 460
+// Pointer-chase latency through the texture path with a sampler (TEX; HLSL Texture2D.SampleLevel).
+// RG32_SFLOAT image: the 2x2 quad of a node holds the normalized uv of the next node's quad centre.
+// Sampling at the quad centre with a LINEAR sampler blends 4 identical texels (exact result, the filter
+// stage is exercised); with a NEAREST sampler it returns one of them.
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(binding = 0) uniform sampler2D img;
+// pc.start = packed integer coords of the first node's quad origin, pc.a = layout seed,
+// pc.b = region width in blocks, pc.c = region origin in blocks, pc.d = image size (w | h << 16)
+
+void main() {
+    vec2 size = vec2(pc.d & 0xffffu, pc.d >> 16);
+    uint lid = gl_LocalInvocationIndex;
+    uint gid = gl_GlobalInvocationID.x;
+    uint nthreads = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    float acc = 0.0;
+    for (uint n = gid; n < pc.warm_n; n += nthreads) acc += textureLod(img, (vec2(tex_coord(n, pc.a, pc.b, pc.c)) + 1.0) / size, 0.0).x;
+    if (acc == -1.0) res[pc.slot * 8u + 5u] = 1u;
+    if (pc.iters == 0u) return;
+    barrier();
+    if (lid != 0u) return;
+    vec2 uv = (vec2(pc.start & 0xffffu, pc.start >> 16) + 1.0) / size;
+    uint64_t t0 = clockARB();
+    for (uint k = 0u; k < pc.iters; ++k) uv = textureLod(img, uv, 0.0).xy;
+    uint64_t t1 = clockARB();
+    uvec2 q = uvec2(uv * size - 0.5);  // back to the quad origin (centre - 1, rounded)
+    write_result(t1 - t0, q.x | (q.y << 16), pc.iters);
+}

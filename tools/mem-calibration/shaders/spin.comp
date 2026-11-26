@@ -1,0 +1,12 @@
+#version 460
+// One thread spins for pc.iters SM cycles without touching memory: an idle separator around every
+// measured dispatch, so PM samples straddling a boundary see no foreign memory traffic.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    uint64_t t0 = clockARB();
+    uint64_t t = t0;
+    while (t - t0 < uint64_t(pc.iters)) t = clockARB();
+    if (t == 0UL) res[pc.slot * 8u + 5u] = 1u;
+}

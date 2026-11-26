@@ -1,0 +1,13 @@
+[package]
+name = "ngfx-client"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+flate2 = "1"
+
+[dev-dependencies]
+model.workspace = true

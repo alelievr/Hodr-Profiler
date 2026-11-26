@@ -1,0 +1,20 @@
+#version 460
+// Pointer-chase latency of groupshared / shared memory (LDS). A single thread chases, so there are no
+// bank conflicts. The chain (word indices) is copied from a buffer into shared memory first.
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(std430, binding = 0) readonly buffer Chain { uint chain[]; };
+shared uint sh[12288];  // 48 KB
+// pc.warm_n = words to copy into shared memory, pc.b = first word of this case's chain in the buffer
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    for (uint w = lid; w < pc.warm_n; w += 1024u) sh[w] = chain[pc.b + w];
+    barrier();
+    if (lid != 0u) return;
+    uint i = pc.start;
+    uint64_t t0 = clockARB();
+    for (uint k = 0u; k < pc.iters; ++k) i = sh[i];
+    uint64_t t1 = clockARB();
+    write_result(t1 - t0, i, pc.iters);
+}

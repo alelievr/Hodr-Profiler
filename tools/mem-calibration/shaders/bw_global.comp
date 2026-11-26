@@ -1,0 +1,51 @@
+#version 460
+// Streaming read bandwidth through the LSU global path (SSBO -> LDG), many warps.
+// Each loop iteration issues 4 independent loads per thread.
+//   mode 0 (pc.a = 0): grid-stride, fully coalesced 128-bit loads over a power-of-two region of
+//                      pc.b + 1 uvec4 (L2- or VRAM-resident depending on the region size)
+//   mode 1           : every workgroup re-reads the same small region (pc.b + 1 uvec4) -> L1-resident
+//   mode 2 (bad)     : 32-bit loads, one per 128 B line per thread: a warp touches 32 lines / 32 sectors
+//                      per request (uncoalesced), region of pc.b + 1 words
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer B4 { uvec4 d4[]; };
+layout(std430, binding = 1) readonly buffer B1 { uint d1[]; };
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationIndex;
+    uint T = gl_NumWorkGroups.x * 256u;
+    uint m = pc.b;
+    uvec4 a0 = uvec4(0u), a1 = uvec4(0u), a2 = uvec4(0u), a3 = uvec4(0u);
+    if (pc.a == 0u) {
+        uint idx = gid;
+        for (uint k = 0u; k < pc.iters; ++k) {
+            a0 ^= d4[idx & m];
+            a1 ^= d4[(idx + T) & m];
+            a2 ^= d4[(idx + 2u * T) & m];
+            a3 ^= d4[(idx + 3u * T) & m];
+            idx += 4u * T;
+        }
+    } else if (pc.a == 1u) {
+        uint idx = lid + gl_WorkGroupID.x * 256u;
+        for (uint k = 0u; k < pc.iters; ++k) {
+            a0 ^= d4[idx & m];
+            a1 ^= d4[(idx + 256u) & m];
+            a2 ^= d4[(idx + 512u) & m];
+            a3 ^= d4[(idx + 768u) & m];
+            idx += 1024u;
+        }
+    } else {
+        uint idx = gid * 32u;
+        uint st = T * 32u;
+        for (uint k = 0u; k < pc.iters; ++k) {
+            a0.x ^= d1[idx & m];
+            a1.x ^= d1[(idx + st) & m];
+            a2.x ^= d1[(idx + 2u * st) & m];
+            a3.x ^= d1[(idx + 3u * st) & m];
+            idx += 4u * st;
+        }
+    }
+    uvec4 a = a0 ^ a1 ^ a2 ^ a3;
+    if (a.x == 0x9E3779B9u && a.y == 0x7F4A7C15u) res[pc.slot * 8u + 5u] = a.z;
+}

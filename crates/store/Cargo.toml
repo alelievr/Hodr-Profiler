@@ -1,0 +1,12 @@
+[package]
+name = "store"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+duckdb.workspace = true
+rustc-hash = "2"

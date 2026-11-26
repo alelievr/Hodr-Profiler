@@ -1,0 +1,72 @@
+#version 460
+// Streaming global-load bandwidth variants (SSBO -> LDG), compiled per variant by build.rs:
+//   W    = 1 / 2 / 4 uint components per load (32 / 64 / 128-bit loads)
+//   U    = independent loads per thread per loop iteration (4 / 8 / 16)
+//   QUAL = buffer qualifiers: readonly (default) | readonly restrict | (none) | coherent readonly
+//   (nontemporal: build.rs adds the SPIR-V Nontemporal memory operand to the data loads)
+// One loop iteration of a workgroup reads one "chunk" of U rows x 256 elements; every warp-level
+// load reads 32 consecutive elements (fully coalesced) and the U loads of an iteration sit at
+// compile-time offsets (row u = +u*256 elements) from one base address, so the address math is one
+// IMAD per iteration, not per load, and nothing in the loop is a bounds check.
+//   pc.a = 0 (L1)     : chunk = (workgroup + k) & pc.b; all workgroups re-read the same small region
+//                       of (pc.b + 1) chunks (L1-resident per SM)
+//   pc.a = 1 (stream) : chunk = (workgroup + k * groups) & pc.b; grid-stride over chunks, a
+//                       power-of-two region of (pc.b + 1) chunks (L2), or one pass (VRAM, pc.b = ~0)
+//   pc.a = 2 (gstride): classic grid-stride: element = gid + (k * U + u) * T (T = all threads);
+//                       wraps by compare at pc.b elements (a multiple of U * T); per-load offsets are
+//                       runtime (one IADD per load)
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+#ifndef W
+#define W 4
+#endif
+#ifndef U
+#define U 8
+#endif
+#ifndef QUAL
+#define QUAL readonly
+#endif
+#if W == 4
+#define T uvec4
+#define RED(a) (a.x ^ a.y ^ a.z ^ a.w)
+#elif W == 2
+#define T uvec2
+#define RED(a) (a.x ^ a.y)
+#else
+#define T uint
+#define RED(a) (a)
+#endif
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) QUAL buffer B { T d[]; };
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint wg = gl_WorkGroupID.x;
+    uint G = gl_NumWorkGroups.x;
+    T acc0 = T(0u), acc1 = T(0u);
+    if (pc.a == 2u) {
+        uint TT = G * 256u;
+        uint e = wg * 256u + lid;
+        for (uint k = 0u; k < pc.iters; ++k) {
+            [[unroll]] for (uint u = 0u; u < U; u += 2u) {
+                acc0 ^= d[e + u * TT];
+                acc1 ^= d[e + (u + 1u) * TT];
+            }
+            e += U * TT;
+            if (e >= pc.b) e -= pc.b;
+        }
+    } else {
+        uint c = wg;
+        uint step = pc.a == 0u ? 1u : G;
+        for (uint k = 0u; k < pc.iters; ++k) {
+            uint e = (c & pc.b) * (U * 256u) + lid;
+            [[unroll]] for (uint u = 0u; u < U; u += 2u) {
+                acc0 ^= d[e + u * 256u];
+                acc1 ^= d[e + (u + 1u) * 256u];
+            }
+            c += step;
+        }
+    }
+    T a = acc0 ^ acc1;
+    if (RED(a) == 0x9E3779B9u) res[pc.slot * 8u + 5u] = 1u;
+}

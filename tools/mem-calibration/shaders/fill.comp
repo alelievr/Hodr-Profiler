@@ -1,0 +1,13 @@
+#version 460
+// Fills a buffer with pseudo-random words (incompressible content for bandwidth sources and images).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer B { uint d[]; };
+layout(push_constant) uniform PC { uint first; uint count; uint seed; uint pad; } pc;
+uint hash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+void main() {
+    uint nthreads = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += nthreads) d[pc.first + i] = hash((pc.first + i) ^ pc.seed);
+}

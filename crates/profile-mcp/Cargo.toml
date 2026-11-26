@@ -1,0 +1,35 @@
+[package]
+name = "profile-mcp"
+description = "MCP server over the Hodr Profiler store: read-only trace analysis tools for Claude"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "profile_mcp"
+
+[[bin]]
+name = "hodr-profiler-mcp"
+path = "src/bin/hodr-profiler-mcp.rs"
+
+[dependencies]
+model.workspace = true
+store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+duckdb.workspace = true
+# Official MCP Rust SDK, pinned (API moves fast between minors).
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-std", "time"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+ingest.workspace = true
+ngfx-client.workspace = true
+rmcp = { version = "=3.11.0", default-features = false, features = ["client", "transport-child-process"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

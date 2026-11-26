@@ -1,0 +1,98 @@
+/* Design tokens. Dark by default (the app is dark-only for now). Canvas charts read these at draw time. */
+:root {
+  color-scheme: dark;
+  --bg: #0e1014;
+  --panel: #14171d;
+  --panel-2: #1a1e26;
+  --panel-3: #222733;
+  --border: #272c37;
+  --border-strong: #353b48;
+  --text: #d6dbe4;
+  --text-strong: #f0f3f8;
+  --muted: #8790a0;
+  --faint: #5d6573;
+  --accent: #4c9ffe;
+  --accent-strong: #77b6ff;
+  --sel-bg: rgba(76, 159, 254, 0.2);
+  --hover-bg: rgba(255, 255, 255, 0.04);
+  --ok: #3fb950;
+  --ok-bg: rgba(63, 185, 80, 0.14);
+  --rough: #d29922;
+  --rough-bg: rgba(210, 153, 34, 0.16);
+  --noise: #f85149;
+  --noise-bg: rgba(248, 81, 73, 0.15);
+  --warn: #e3b341;
+  --warn-bg: rgba(227, 179, 65, 0.12);
+  --danger: #f85149;
+  --chart-grid: #2a303c;
+  --chart-band: rgba(255, 255, 255, 0.06);
+  --chart-dur: #4c9ffe;
+  --chart-val: #c792ea;
+  --q0: #4c9ffe;
+  --q1: #c792ea;
+  --q2: #56d4bc;
+  --q3: #f0a35e;
+
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  --fs: 12px;
+  --fs-small: 11px;
+  --radius: 4px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: var(--fs) / 1.35 var(--font);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+kbd {
+  font: var(--fs-small) var(--mono);
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 3px;
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--panel-3);
+  border: 2px solid var(--panel);
+  border-radius: 6px;
+}
+::-webkit-scrollbar-corner,
+::-webkit-scrollbar-track {
+  background: var(--panel);
+}

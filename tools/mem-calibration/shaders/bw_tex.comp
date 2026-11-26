@@ -1,0 +1,41 @@
+#version 460
+// Texture-path throughput, many warps, 4 independent fetches per thread per iteration.
+// Each workgroup (256 threads) covers one 16x16-texel tile per fetch; tiles advance grid-stride over
+// a power-of-two image (pc.b x pc.c texels). The image size picks the level (L1 / L2 / VRAM resident).
+//   mode 0 (pc.a = 0): texelFetch (TLD, unfiltered)
+//   mode 1           : textureLod at texel corners with the bound sampler (LINEAR -> 4-texel bilinear)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0) uniform sampler2D img;
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint G = gl_NumWorkGroups.x;
+    uint tiles_x = pc.b / 16u, tiles = tiles_x * (pc.c / 16u);  // powers of two
+    uint tmask = tiles - 1u, xmask = tiles_x - 1u, xshift = uint(findLSB(tiles_x));
+    uvec2 inner = uvec2(lid & 15u, lid >> 4);
+    vec2 inv = 1.0 / vec2(pc.b, pc.c);
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+    uint t = gl_WorkGroupID.x;
+    for (uint k = 0u; k < pc.iters; ++k) {
+        uint t0 = t & tmask, t1 = (t + G) & tmask, t2 = (t + 2u * G) & tmask, t3 = (t + 3u * G) & tmask;
+        ivec2 c0 = ivec2(uvec2(t0 & xmask, t0 >> xshift) * 16u + inner);
+        ivec2 c1 = ivec2(uvec2(t1 & xmask, t1 >> xshift) * 16u + inner);
+        ivec2 c2 = ivec2(uvec2(t2 & xmask, t2 >> xshift) * 16u + inner);
+        ivec2 c3 = ivec2(uvec2(t3 & xmask, t3 >> xshift) * 16u + inner);
+        if (pc.a == 0u) {
+            a0 += texelFetch(img, c0, 0);
+            a1 += texelFetch(img, c1, 0);
+            a2 += texelFetch(img, c2, 0);
+            a3 += texelFetch(img, c3, 0);
+        } else {
+            a0 += textureLod(img, (vec2(c0) + 1.0) * inv, 0.0);
+            a1 += textureLod(img, (vec2(c1) + 1.0) * inv, 0.0);
+            a2 += textureLod(img, (vec2(c2) + 1.0) * inv, 0.0);
+            a3 += textureLod(img, (vec2(c3) + 1.0) * inv, 0.0);
+        }
+        t += 4u * G;
+    }
+    vec4 a = a0 + a1 + a2 + a3;
+    if (a.x == -1.0) res[pc.slot * 8u + 5u] = 1u;
+}

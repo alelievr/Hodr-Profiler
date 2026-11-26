@@ -1,0 +1,19 @@
+[package]
+name = "ingest"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+model.workspace = true
+ngfx-client.workspace = true
+store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+png = "0.18"
+base64 = "0.23"
+
+# the load_metrics example polls the available RAM like the app (RAM floor)
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

@@ -1,0 +1,19 @@
+#version 460
+// Pointer-chase latency of a uniform/constant buffer with a dynamic index (LDC; HLSL cbuffer array).
+// Nodes are 64 B apart (constant-cache line granularity, so no set aliasing); the .x of a node's uvec4
+// holds the uvec4 index of the next node.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(std140, binding = 0) uniform Const { uvec4 cdata[4096]; };  // 64 KB
+
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    uint acc = 0u;
+    for (uint n = 0u; n < pc.warm_n; ++n) acc += cdata[n * 4u].x;  // warm the constant caches
+    if (acc == 0x9E3779B9u) res[pc.slot * 8u + 5u] = acc;
+    uint i = pc.start;
+    uint64_t t0 = clockARB();
+    for (uint k = 0u; k < pc.iters; ++k) i = cdata[i].x;
+    uint64_t t1 = clockARB();
+    write_result(t1 - t0, i, pc.iters);
+}

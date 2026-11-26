@@ -1,0 +1,34 @@
+#version 460
+// Pointer-chase latency through the LSU global-load path (SSBO -> LDG; HLSL StructuredBuffer).
+// Chain: word index i -> next[i] = word index of the next node. Nodes are 128 B lines in a random
+// cyclic permutation (Sattolo); case k uses word slot k inside each line, so 32 chains share one buffer.
+// Dispatch shapes:
+//   measured : 1 workgroup. All 1024 threads first touch warm_n lines in parallel (fills this SM's
+//              L1 with the working set), then thread 0 alone chases `iters` dependent loads.
+//   warm-only: iters == 0, many workgroups stream-touch warm_n lines (fills L2, or evicts it when
+//              bound to the flush buffer).
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+#ifdef RW
+layout(std430, binding = 0) buffer Chain { uint next[]; };
+#else
+layout(std430, binding = 0) readonly buffer Chain { uint next[]; };
+#endif
+// pc.a = word slot inside the 128 B line, pc.b = first line of the warm range
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint gid = gl_GlobalInvocationID.x;
+    uint nthreads = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint acc = 0u;
+    for (uint l = gid; l < pc.warm_n; l += nthreads) acc += next[(pc.b + l) * 32u + pc.a];
+    if (acc == 0x9E3779B9u) res[pc.slot * 8u + 5u] = acc;  // practically never true; keeps the loads
+    if (pc.iters == 0u) return;
+    barrier();
+    if (lid != 0u) return;
+    uint i = pc.start;
+    uint64_t t0 = clockARB();
+    for (uint k = 0u; k < pc.iters; ++k) i = next[i];
+    uint64_t t1 = clockARB();
+    write_result(t1 - t0, i, pc.iters);
+}
