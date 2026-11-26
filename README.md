@@ -7,6 +7,8 @@ views, warp-stall and pipe breakdowns in cycles, shaders in flight, hot source l
 tracing and GPU idle analyses. An MCP server over the store and an in-app Claude Code runner let an agent
 triage a trace with checked evidence and map shaders back to your source repository.
 
+![Hodr Profiler: GPU timeline with per-pass statistics across 300 frames](docs/images/screenshot.png)
+
 ## Prerequisites
 
 - Windows with an NVIDIA GPU (the measured numbers in `docs/` are from an RTX 5090).
