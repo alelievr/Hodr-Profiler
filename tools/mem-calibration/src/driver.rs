@@ -118,6 +118,37 @@ pub const METRICS: &[&str] = &[
     "SYS Frequency",
 ];
 
+/// Metrics of the math-pipe group ("pipes"): every issue / pipe counter of the Top-Level Triage set, the warps and
+/// stalls that explain a pipe below its peak, and the clocks the acceptance rules check.
+pub const PIPE_METRICS: &[&str] = &[
+    "SM Issue Stage Throughput",
+    "SM ALU Pipe Throughput",
+    "SM ALU 64-bit Pipe Throughput",
+    "SM FMA Pipe Throughput",
+    "SM FMA Pipe Active",
+    "SM FMAHeavy Pipe Throughput",
+    "SM FMAHeavy Pipe Active",
+    "SM XU Pipe Throughput",
+    "SM Uniform Pipe Active",
+    "SM Tensor Pipe Active",
+    "SM Throughput",
+    "Sync CS SM Warps",
+    "CS Register Allocation (Sync)",
+    "Stalled on Math Pipe Throttle",
+    "Stalled on Selected",
+    "Stalled on Not Selected",
+    "Stalled on Wait",
+    "Stalled on Short Scoreboard",
+    "Stalled on Dispatch Stall",
+    "Stalled on Branch Resolving",
+    "Stalled on No Instructions",
+    "Stalled on Misc",
+    "GPC Frequency",
+    "VRAM Frequency",
+    "VidL2 Frequency",
+    "SYS Frequency",
+];
+
 fn run_cmd(exe: &str, args: &[&str]) -> String {
     match Command::new(exe).args(args).output() {
         Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -311,7 +342,9 @@ fn extract(c: &mut Client, trace: &Path, run_json: &Path) -> Result<Value> {
     let sample_ns = last.pointer("/records/0/time_range/duration_ns").and_then(Value::as_f64).unwrap_or(6086.0);
     let queues = c.call_paged("gpu_trace.get_timeline_structure", json!({"trace_id": tid, "query": "queues", "device_index": dev}))?;
     let cat = catalog(c, &tid)?;
-    let metrics: Vec<(String, u64, Vec<String>)> = METRICS
+    let run: Value = serde_json::from_slice(&std::fs::read(run_json).with_context(|| format!("reading {}", run_json.display()))?)?;
+    let wanted = if run["group"] == "pipes" { PIPE_METRICS } else { METRICS };
+    let metrics: Vec<(String, u64, Vec<String>)> = wanted
         .iter()
         .filter_map(|n| {
             find_metric(&cat, n).map(|m| {
@@ -320,7 +353,7 @@ fn extract(c: &mut Client, trace: &Path, run_json: &Path) -> Result<Value> {
             })
         })
         .collect();
-    let missing: Vec<&str> = METRICS.iter().copied().filter(|n| find_metric(&cat, n).is_none()).collect();
+    let missing: Vec<&str> = wanted.iter().copied().filter(|n| find_metric(&cat, n).is_none()).collect();
     let mut measured = Vec::new();
     let mut labels_seen = Vec::new();
     for q in &queues {
@@ -380,7 +413,33 @@ fn extract(c: &mut Client, trace: &Path, run_json: &Path) -> Result<Value> {
             measured.push(rec);
         }
     }
-    let run: Value = serde_json::from_slice(&std::fs::read(run_json).with_context(|| format!("reading {}", run_json.display()))?)?;
+    // Pipe kernels: Nsight's static SASS instruction mix of every pipeline (categories with numeric family /
+    // operation / pipe ids). The analysis takes the difference of the unroll-16 and unroll-32 builds.
+    let mut instruction_mix = serde_json::Map::new();
+    if run["group"] == "pipes" {
+        match c.call_paged("gpu_trace.get_shader_catalog", json!({"trace_id": tid, "device_index": dev, "query": "pipelines"})) {
+            Ok(pipes) => {
+                for p in pipes {
+                    let name = p["name"].as_str().unwrap_or("");
+                    let Some(at) = name.find("memcal_pipe_") else { continue };
+                    let key = name[at..].split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).next().unwrap_or("").to_string();
+                    let Some(si) = p["shader_indices"].get(0).and_then(Value::as_u64) else { continue };
+                    let mix = c.call(
+                        "gpu_trace.get_shader_analysis",
+                        json!({"trace_id": tid, "device_index": dev, "query": "instruction_mix", "kind": "shader", "shader_index": si, "limit": 10000}),
+                    );
+                    let v = match mix {
+                        Ok(m) => json!({"pipeline": name, "shader_index": si, "summary": m["instruction_mix"], "records": m["records"]}),
+                        Err(e) => json!({"pipeline": name, "shader_index": si, "error": e.to_string()}),
+                    };
+                    instruction_mix.insert(key, v);
+                }
+            }
+            Err(e) => {
+                instruction_mix.insert("error".into(), json!(e.to_string()));
+            }
+        }
+    }
     let sub_names: Value = metrics.iter().map(|(n, mi, s)| (n.clone(), json!({"metric_index": mi, "sub_metrics": s}))).collect::<serde_json::Map<_, _>>().into();
     let _ = c.call("gpu_trace.close_trace", json!({"trace_id": tid}));
     Ok(json!({
@@ -401,6 +460,7 @@ fn extract(c: &mut Client, trace: &Path, run_json: &Path) -> Result<Value> {
         "metrics_missing": missing,
         "labels_seen": labels_seen.len(),
         "measured": measured,
+        "instruction_mix": instruction_mix,
         "run": run,
     }))
 }

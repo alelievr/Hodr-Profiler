@@ -279,6 +279,23 @@ pub fn analyze(runs: &Path, out_dir: &Path, extra: &AnalyzeExtra) -> Result<()> 
         .collect();
     let base_rate = med(&stats(&mut base)).unwrap_or(0.0);
 
+    // ---- pipe kernels: SASS per source operation from the static instruction mixes ----
+    let mut mixes: BTreeMap<String, Value> = BTreeMap::new();
+    for ex in &extracts {
+        if let Some(m) = ex["instruction_mix"].as_object() {
+            for (k, v) in m {
+                if v.get("records").is_some() {
+                    mixes.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+    }
+    let sass_per_op: BTreeMap<String, Value> = cases
+        .values()
+        .filter(|c| c["kind"] == "pipe")
+        .filter_map(|c| c["access"].as_str().map(|a| (a.to_string(), pipe_sass_per_op(&mixes, a))))
+        .collect();
+
     // ---- per case ----
     let mut case_out: BTreeMap<String, Value> = BTreeMap::new();
     for (id, c) in &cases {
@@ -363,6 +380,57 @@ pub fn analyze(runs: &Path, out_dir: &Path, extra: &AnalyzeExtra) -> Result<()> 
                 "gcc_constant_hit_rate_pct": col(&|m| m.m("GCC Constant Hit-Rate", 0)),
             });
             let spread = lat.get("spread_pct").and_then(Value::as_f64).or_else(|| shader.get("spread_pct").and_then(Value::as_f64)).unwrap_or(0.0);
+            o["spread_flag"] = json!(spread > SPREAD_FLAG_PCT);
+        } else if kind == "pipe" {
+            // Math pipes: warp-level source operations per cycle per SM (Nsight action duration x GPC clock), times
+            // the SASS instructions per operation (instruction-mix difference) = instructions per cycle per SM; the
+            // pipe counter's % of peak during the action turns that into the instructions per cycle its 100 % is.
+            let opi = c["ops_per_iter"].as_f64().unwrap_or(0.0);
+            let ops_ipc = |m: &Meas| Some(opi * m.iters / (m.duration_ns * m.gpc()? / 1000.0) / sm_count);
+            let sass = sass_per_op.get(access).cloned().unwrap_or(Value::Null);
+            let (target_per_op, total_per_op) = match (sass["target_per_op"].as_f64(), sass["total_per_op"].as_f64()) {
+                (Some(t), Some(a)) if t > 0.0 => (t, a),
+                _ => (1.0, 1.0),
+            };
+            let target = c["expected_level"].as_str().unwrap_or("");
+            let metric = pipe_metric(target);
+            o["iters"] = c["iters"].clone();
+            o["variant"] = c["variant"].clone();
+            o["workgroups"] = c["workgroups"].clone();
+            o["target_pipe"] = json!(target);
+            o["target_metric"] = json!(metric);
+            o["expected_sass"] = json!(expected_sass(access));
+            o["sass_per_op"] = sass.clone();
+            o["source_ops_per_clk_per_sm"] = col(&|m| ops_ipc(m));
+            o["target_inst_per_clk_per_sm"] = col(&|m| Some(ops_ipc(m)? * target_per_op));
+            o["inst_per_clk_per_sm"] = col(&|m| Some(ops_ipc(m)? * total_per_op));
+            let pct = |n: &str| col(&|m| m.m(n, 0));
+            o["nsight_pct_of_peak"] = Value::Object(PIPE_COUNTERS.iter().map(|n| (n.to_string(), pct(n))).collect());
+            if let Some(mn) = metric {
+                o["peak_warp_inst_per_clk_per_sm"] = col(&|m| {
+                    let p = m.m(mn, 0)?;
+                    if p > 1.0 { ops_ipc(m).map(|x| x * target_per_op / (p / 100.0)) } else { None }
+                });
+            }
+            // Issue: every SASS instruction of the loop body (the ~3 loop-overhead instructions per 128 or 256
+            // operations are not counted: the estimate is 1-2 % low).
+            o["issue_peak_estimate"] = col(&|m| {
+                let p = m.m("SM Issue Stage Throughput", 0)?;
+                if p > 1.0 { ops_ipc(m).map(|x| x * total_per_op / (p / 100.0)) } else { None }
+            });
+            o["diagnosis"] = json!({
+                "cs_warps_per_sm": pct("Sync CS SM Warps"),
+                "stalls_warps_per_cycle": {
+                    "math_pipe_throttle": pct("Stalled on Math Pipe Throttle"),
+                    "selected": pct("Stalled on Selected"),
+                    "not_selected": pct("Stalled on Not Selected"),
+                    "wait": pct("Stalled on Wait"),
+                    "short_scoreboard": pct("Stalled on Short Scoreboard"),
+                    "dispatch_stall": pct("Stalled on Dispatch Stall"),
+                    "no_instructions": pct("Stalled on No Instructions"),
+                },
+            });
+            let spread = o["peak_warp_inst_per_clk_per_sm"].get("spread_pct").and_then(Value::as_f64).unwrap_or(0.0);
             o["spread_flag"] = json!(spread > SPREAD_FLAG_PCT);
         } else {
             // Bandwidth: bytes the shader requested / Nsight action duration.
@@ -650,6 +718,53 @@ pub fn analyze(runs: &Path, out_dir: &Path, extra: &AnalyzeExtra) -> Result<()> 
             }));
         }
     }
+    // ---- math-pipe peaks: per pipe counter, the case that loads it most (its counter at >= 20 %, the SASS count
+    // read from the instruction mix); the other cases of the same pipe are kept as a consistency check ----
+    let mut pipes = serde_json::Map::new();
+    let pipe_cases: Vec<&Value> = case_out.values().filter(|o| o["kind"] == "pipe").collect();
+    for target in ["FMA", "FMAHeavy", "ALU", "XU", "Uniform", "ALU 64-bit"] {
+        let Some(metric) = pipe_metric(target) else { continue };
+        let load = |o: &Value| med(&o["nsight_pct_of_peak"][metric]).unwrap_or(0.0);
+        let mut cands: Vec<&Value> = pipe_cases
+            .iter()
+            .copied()
+            .filter(|o| o["target_pipe"] == target && load(o) >= 20.0 && o["sass_per_op"]["target_per_op"].is_number())
+            .filter(|o| med(&o["peak_warp_inst_per_clk_per_sm"]).is_some())
+            .collect();
+        cands.sort_by(|a, b| load(b).total_cmp(&load(a)));
+        let Some(best) = cands.first() else { continue };
+        pipes.insert(
+            metric.to_string(),
+            json!({
+                "case": best["id"], "instruction": best["expected_sass"], "sass_per_op": best["sass_per_op"],
+                "pct_of_peak": best["nsight_pct_of_peak"][metric],
+                "target_inst_per_clk_per_sm": best["target_inst_per_clk_per_sm"],
+                "peak_warp_inst_per_clk_per_sm": best["peak_warp_inst_per_clk_per_sm"],
+                "other_cases": cands.iter().skip(1).map(|o| json!({"case": o["id"], "pct_of_peak": med(&o["nsight_pct_of_peak"][metric]),
+                    "peak_warp_inst_per_clk_per_sm": med(&o["peak_warp_inst_per_clk_per_sm"])})).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    // Issue: the case with the highest issue-stage load (every instruction counts there).
+    let issue_load = |o: &Value| med(&o["nsight_pct_of_peak"]["SM Issue Stage Throughput"]).unwrap_or(0.0);
+    if let Some(best) = pipe_cases
+        .iter()
+        .copied()
+        .filter(|o| o["sass_per_op"]["total_per_op"].is_number() && med(&o["issue_peak_estimate"]).is_some() && issue_load(o) >= 20.0)
+        .max_by(|a, b| issue_load(a).total_cmp(&issue_load(b)))
+    {
+        pipes.insert(
+            "SM Issue Stage Throughput".into(),
+            json!({
+                "case": best["id"], "instruction": best["expected_sass"], "sass_per_op": best["sass_per_op"],
+                "pct_of_peak": best["nsight_pct_of_peak"]["SM Issue Stage Throughput"],
+                "target_inst_per_clk_per_sm": best["inst_per_clk_per_sm"],
+                "peak_warp_inst_per_clk_per_sm": best["issue_peak_estimate"],
+                "note": "loop body only (the ~3 loop-overhead instructions per iteration are not counted: 1-2 % low)",
+            }),
+        );
+    }
+
     // Previous result's references (fastest case per unit, as the app picked them) for comparison.
     let previous = match &extra.previous_result {
         Some(p) => {
@@ -716,7 +831,7 @@ pub fn analyze(runs: &Path, out_dir: &Path, extra: &AnalyzeExtra) -> Result<()> 
         "capture_settings": sinfo["settings"],
         "trace_session_settings": first.pointer("/info_tables/Session Settings"),
         "clocks": clocks,
-        "calibration": {"latency": latency, "bandwidth": bandwidth, "bandwidth_reference": bw_reference},
+        "calibration": {"latency": latency, "bandwidth": bandwidth, "bandwidth_reference": bw_reference, "pipes": pipes},
         "previous_bandwidth_reference": previous,
         "published_bandwidth": published_numbers(),
         "sessions": sessions,
@@ -737,6 +852,89 @@ pub fn analyze(runs: &Path, out_dir: &Path, extra: &AnalyzeExtra) -> Result<()> 
     std::fs::write(&mp, md)?;
     eprintln!("memcal: wrote {} and {}", jp.display(), mp.display());
     Ok(())
+}
+
+/// Issue / math pipe counters recorded for every pipe case (driver::PIPE_METRICS).
+const PIPE_COUNTERS: &[&str] = &[
+    "SM Issue Stage Throughput",
+    "SM ALU Pipe Throughput",
+    "SM ALU 64-bit Pipe Throughput",
+    "SM FMA Pipe Throughput",
+    "SM FMA Pipe Active",
+    "SM FMAHeavy Pipe Throughput",
+    "SM FMAHeavy Pipe Active",
+    "SM XU Pipe Throughput",
+    "SM Uniform Pipe Active",
+    "SM Tensor Pipe Active",
+];
+
+/// Nsight counter of a pipe case's target (workload "pipes" `expected_level`).
+fn pipe_metric(target: &str) -> Option<&'static str> {
+    Some(match target {
+        "FMA" => "SM FMA Pipe Throughput",
+        "FMAHeavy" => "SM FMAHeavy Pipe Throughput",
+        "ALU" => "SM ALU Pipe Throughput",
+        "XU" => "SM XU Pipe Throughput",
+        "Uniform" => "SM Uniform Pipe Active",
+        "ALU 64-bit" => "SM ALU 64-bit Pipe Throughput",
+        "Issue" => "SM Issue Stage Throughput",
+        _ => return None,
+    })
+}
+
+/// The SASS a pipe case is written to produce (shaders/pipe.comp); the instruction mix checks the count.
+fn expected_sass(access: &str) -> &'static str {
+    match access {
+        "pipe_ffma" => "FFMA",
+        "pipe_imad" => "IMAD",
+        "pipe_iadd3" => "IADD3",
+        "pipe_lop3" => "LOP3",
+        "pipe_fmnmx" => "FMNMX",
+        "pipe_rsq" => "MUFU.RSQ",
+        "pipe_ex2" => "MUFU.EX2",
+        "pipe_uniform" => "UIADD3",
+        "pipe_i64" => "IADD3 + IADD3.X (64-bit add)",
+        "pipe_f64mnmx" => "DMNMX",
+        "pipe_mix" => "FFMA + IADD3",
+        _ => "",
+    }
+}
+
+/// Static instruction categories of a pipe kernel build: (family, operation, pipe) id -> count.
+fn mix_categories(mixes: &BTreeMap<String, Value>, access: &str, unroll: u32) -> Option<BTreeMap<(i64, i64, i64), f64>> {
+    let m = mixes.get(&format!("memcal_{access}_u{unroll}"))?;
+    let mut out = BTreeMap::new();
+    for r in m["records"].as_array()? {
+        let k = (r["family"].as_i64().unwrap_or(-1), r["operation"].as_i64().unwrap_or(-1), r["pipe"].as_i64().unwrap_or(-1));
+        *out.entry(k).or_insert(0.0) += r["count"].as_f64().unwrap_or(0.0);
+    }
+    Some(out)
+}
+
+/// SASS instructions per source operation of a pipe kernel: the static instruction mix of its unroll-32 build
+/// minus its unroll-16 build is the code of exactly 128 operations per thread (prologue and epilogue cancel).
+/// `target_per_op`: the categories on the pipe of the largest category (Nsight's numeric pipe id);
+/// `total_per_op`: every category. Null when a mix is missing.
+fn pipe_sass_per_op(mixes: &BTreeMap<String, Value>, access: &str) -> Value {
+    let (Some(a), Some(b)) = (mix_categories(mixes, access, 16), mix_categories(mixes, access, 32)) else { return Value::Null };
+    let mut keys: Vec<(i64, i64, i64)> = a.keys().chain(b.keys()).copied().collect();
+    keys.sort();
+    keys.dedup();
+    let mut diff: Vec<((i64, i64, i64), f64)> = keys
+        .into_iter()
+        .map(|k| (k, (b.get(&k).copied().unwrap_or(0.0) - a.get(&k).copied().unwrap_or(0.0)) / 128.0))
+        .filter(|(_, d)| d.abs() > 1e-9)
+        .collect();
+    diff.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let Some(&((_, _, pipe), _)) = diff.first() else { return Value::Null };
+    let target: f64 = diff.iter().filter(|((_, _, p), d)| *p == pipe && *d > 0.0).map(|(_, d)| d).sum();
+    let total: f64 = diff.iter().filter(|(_, d)| *d > 0.0).map(|(_, d)| d).sum();
+    let static_total = |u: u32| mixes.get(&format!("memcal_{access}_u{u}")).map_or(Value::Null, |m| m["summary"]["total_instruction_count"].clone());
+    json!({
+        "target_per_op": target, "total_per_op": total, "pipe_id": pipe,
+        "categories": diff.iter().map(|((f, o, p), d)| json!({"family": f, "operation": o, "pipe": p, "per_op": d})).collect::<Vec<_>>(),
+        "static_total_u16": static_total(16), "static_total_u32": static_total(32),
+    })
 }
 
 /// Published Blackwell microbenchmarks the references are compared with (per clock, so clock-independent).
@@ -782,6 +980,11 @@ fn fmt_bytes(b: f64) -> String {
 
 fn f(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_f64).map_or("-".into(), |x| format!("{x:.1}"))
+}
+
+/// Like `f`, 3 decimals (instructions per cycle).
+fn f3(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_f64).map_or("-".into(), |x| format!("{x:.3}"))
 }
 
 fn markdown(r: &Value) -> String {
@@ -936,6 +1139,43 @@ fn markdown(r: &Value) -> String {
         if !ex.is_empty() {
             s += "\nExcluded from the references:\n\n";
             s += &ex.concat();
+        }
+    }
+    if let Some(pp) = r.pointer("/calibration/pipes").and_then(Value::as_object).filter(|m| !m.is_empty()) {
+        s += "\n## Math-pipe peaks (warp instructions per cycle per SM at 100 % of the counter)\n\n";
+        s += "| counter | peak [p10, p90] | case | SASS | SASS per op | counter % | measured inst/clk/SM | other cases (peak) |\n|---|---|---|---|---|---|---|---|\n";
+        for (metric, p) in pp {
+            let others: Vec<String> = p["other_cases"]
+                .as_array()
+                .map(|a| a.iter().map(|o| format!("{} {:.3}", o["case"].as_str().unwrap_or(""), o["peak_warp_inst_per_clk_per_sm"].as_f64().unwrap_or(f64::NAN))).collect())
+                .unwrap_or_default();
+            s += &format!(
+                "| {metric} | {} [{}, {}] | {} | {} | {} | {} | {} | {} |\n",
+                f3(&p["peak_warp_inst_per_clk_per_sm"], "median"), f3(&p["peak_warp_inst_per_clk_per_sm"], "p10"), f3(&p["peak_warp_inst_per_clk_per_sm"], "p90"),
+                p["case"].as_str().unwrap_or(""), p["instruction"].as_str().unwrap_or(""),
+                p["sass_per_op"]["target_per_op"].as_f64().map_or("?".into(), |x| format!("{x:.3}")),
+                f(&p["pct_of_peak"], "median"), f3(&p["target_inst_per_clk_per_sm"], "median"), others.join(", ")
+            );
+        }
+    }
+    if let Some(cs) = r["cases"].as_object() {
+        let mut pc: Vec<&Value> = cs.values().filter(|o| o["kind"] == "pipe").collect();
+        if !pc.is_empty() {
+            pc.sort_by_key(|o| o["id"].as_str().unwrap_or("").to_string());
+            s += "\n### Pipe cases (counter % of peak, medians)\n\n| case | variant | SASS/op (target, all) | src ops/clk/SM | Issue | FMA | FMAHeavy | ALU | ALU64 | XU | Uniform | peak of target | issue peak est. |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
+            for o in pc {
+                let q = |n: &str| f(&o["nsight_pct_of_peak"][n], "median");
+                s += &format!(
+                    "| {} | {} | {}, {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                    o["id"].as_str().unwrap_or(""), o["variant"].as_str().unwrap_or(""),
+                    o["sass_per_op"]["target_per_op"].as_f64().map_or("?".into(), |x| format!("{x:.3}")),
+                    o["sass_per_op"]["total_per_op"].as_f64().map_or("?".into(), |x| format!("{x:.3}")),
+                    f3(&o["source_ops_per_clk_per_sm"], "median"),
+                    q("SM Issue Stage Throughput"), q("SM FMA Pipe Throughput"), q("SM FMAHeavy Pipe Throughput"), q("SM ALU Pipe Throughput"),
+                    q("SM ALU 64-bit Pipe Throughput"), q("SM XU Pipe Throughput"), q("SM Uniform Pipe Active"),
+                    f3(&o["peak_warp_inst_per_clk_per_sm"], "median"), f3(&o["issue_peak_estimate"], "median"),
+                );
+            }
         }
     }
     let rr = r["rejected_runs"].as_array().map_or(0, |a| a.len());

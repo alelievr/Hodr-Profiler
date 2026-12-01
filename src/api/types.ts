@@ -1086,6 +1086,10 @@ export interface ViewLane {
   /** Pass stats add up over a pass instance (counts, cycles); else a time-weighted mean. */
   sums: boolean;
   passUnit: string;
+  /** Issue / math pipe lanes: the measured peak, warp instructions per cycle per SM (memcal "pipes"). */
+  peakIpc?: number;
+  /** Lane value × this = warp instructions per cycle per SM (with `peakIpc`). */
+  ipcPerValue?: number;
 }
 
 export interface ViewGroup {

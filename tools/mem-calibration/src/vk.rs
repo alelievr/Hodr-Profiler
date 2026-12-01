@@ -1,4 +1,4 @@
-//! Minimal Vulkan compute context on the NVIDIA device (ash).
+﻿//! Minimal Vulkan compute context on the NVIDIA device (ash).
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk;
 use std::ffi::{CStr, CString};
@@ -112,7 +112,7 @@ impl Gpu {
             let mut clock = vk::PhysicalDeviceShaderClockFeaturesKHR::default().shader_subgroup_clock(true);
             let mut smb = vk::PhysicalDeviceShaderSMBuiltinsFeaturesNV::default().shader_sm_builtins(true);
             let mut pex = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(exec_props);
-            let feats = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+            let feats = vk::PhysicalDeviceFeatures::default().shader_int64(true).shader_float64(true);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().features(feats).push_next(&mut clock).push_next(&mut smb).push_next(&mut pex);
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfam).queue_priorities(&prio)];

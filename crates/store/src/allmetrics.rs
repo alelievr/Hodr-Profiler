@@ -559,6 +559,10 @@ impl Store {
             stored.or_else(|| cat_max.get(&(m.metric_index, s.sub_index)).copied())
         };
         let mut views = model::build_views(&catalog, &stall, &typical);
+        // issue / math pipe lanes: the measured peak (instructions per cycle) of this GPU, whatever its clocks
+        if let Some(cal) = model::match_pipe_calibration(&model::calibrations(), self.trace_gpu_name(id)?.as_deref()) {
+            model::apply_pipe_peaks(&mut views, cal, &stall);
+        }
         // the memory analysis' computed lanes lead the Memory view when a calibration applies
         if let Ok(cal) = self.memory_calibration(id)? {
             if let Some(v) = views.iter_mut().find(|v| v.id == "memory") {

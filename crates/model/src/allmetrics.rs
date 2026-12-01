@@ -865,6 +865,13 @@ pub struct ViewLane {
     pub sums: bool,
     /// Unit of the per-pass value ("cycles" for stall / pipe lanes, `unit` for means, the count unit for sums).
     pub pass_unit: String,
+    /// Issue / math pipe lanes with a measured peak (`tools/mem-calibration` group "pipes", [`apply_pipe_peaks`]):
+    /// the warp instructions per cycle per SM that the counter's 100 % stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_ipc: Option<f64>,
+    /// Lane value × this = warp instructions per cycle per SM (set with `peak_ipc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_per_value: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -935,7 +942,25 @@ pub(crate) fn view_lane(m: &CatalogMetric, prefer: &[&str], scale: LaneScale, st
         color,
         sums,
         pass_unit,
+        peak_ipc: None,
+        ipc_per_value: None,
     })
+}
+
+/// Sets the measured peak of every issue / math pipe lane (a "% of peak" counter, shown either as % or, with
+/// [`LaneScale::Pipe`], as busy SM-cycles per µs = % / 100 × `stall.rate_factor`) whose metric the calibration
+/// measured. `ipc_per_value` turns the lane's value back into warp instructions per cycle per SM.
+pub fn apply_pipe_peaks(views: &mut [MetricView], cal: &crate::MemCalibration, stall: &StallScale) {
+    for lane in views.iter_mut().flat_map(|v| v.groups.iter_mut()).flat_map(|g| g.lanes.iter_mut()) {
+        let Some(p) = cal.pipe_peak(&lane.metric_name) else { continue };
+        let per_pct = match lane.lane.scale {
+            LaneScale::Pipe if stall.rate_factor > 0.0 => 100.0 / stall.rate_factor,
+            LaneScale::None if lane.lane.sub_index == 0 && lane.unit.starts_with('%') => 1.0,
+            _ => continue,
+        };
+        lane.peak_ipc = Some(p.peak_ipc);
+        lane.ipc_per_value = Some(per_pct / 100.0 * p.peak_ipc);
+    }
 }
 
 /// The views of a trace from its catalog: Overview (curated), then each view's home groups in [`GROUPS`] order

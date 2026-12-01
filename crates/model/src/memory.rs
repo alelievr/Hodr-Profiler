@@ -64,6 +64,21 @@ pub struct BandwidthCase {
     pub gbs: BTreeMap<String, f64>,
 }
 
+/// Measured peak of one SM issue / math pipe counter (`tools/mem-calibration` group "pipes"): the warp
+/// instructions per cycle per SM the counter's 100 % stands for. Per cycle, so it holds at any clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipePeak {
+    /// Nsight metric name ("SM FMA Pipe Throughput", "SM Issue Stage Throughput", …).
+    pub metric: String,
+    /// Warp instructions per cycle per SM at 100 % (median over the accepted measurements).
+    pub peak_ipc: f64,
+    /// The calibration case it was measured with ("pipe_ffma").
+    pub case: String,
+    /// SASS instruction(s) the case saturates the pipe with ("FFMA").
+    pub instruction: Option<String>,
+}
+
 /// A GPU's memory calibration (`tools/mem-calibration` result).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +99,9 @@ pub struct MemCalibration {
     pub vram_tolerance_pct: f64,
     pub latency: Vec<LatencyLevel>,
     pub bandwidth: Vec<BandwidthCase>,
+    /// Math-pipe peaks (calibrations from 2026-12-01 on; may be the only content of a pipes-only run).
+    #[serde(default)]
+    pub pipes: Vec<PipePeak>,
 }
 
 fn stat_median(v: Option<&Value>) -> Option<f64> {
@@ -145,8 +163,20 @@ pub fn parse_calibration(json: &str, source: &str) -> Result<MemCalibration, Str
             });
         }
     }
-    if latency.is_empty() && bandwidth.is_empty() {
-        return Err(format!("{source}: no latency or bandwidth results"));
+    let mut pipes = Vec::new();
+    if let Some(Value::Object(m)) = cal.get("pipes") {
+        for (metric, p) in m {
+            let Some(peak_ipc) = stat_median(p.get("peak_warp_inst_per_clk_per_sm")).filter(|x| *x > 0.0) else { continue };
+            pipes.push(PipePeak {
+                metric: metric.clone(),
+                peak_ipc,
+                case: p.get("case").and_then(Value::as_str).unwrap_or("").to_string(),
+                instruction: p.get("instruction").and_then(Value::as_str).map(str::to_string),
+            });
+        }
+    }
+    if latency.is_empty() && bandwidth.is_empty() && pipes.is_empty() {
+        return Err(format!("{source}: no latency, bandwidth or pipe results"));
     }
     Ok(MemCalibration {
         gpu,
@@ -161,10 +191,21 @@ pub fn parse_calibration(json: &str, source: &str) -> Result<MemCalibration, Str
         vram_tolerance_pct: tol.and_then(|t| t.get("vram_vs_reference")).and_then(Value::as_f64).unwrap_or(0.5),
         latency,
         bandwidth,
+        pipes,
     })
 }
 
 impl MemCalibration {
+    /// Has memory results (latency or bandwidth); a pipes-only calibration has none.
+    pub fn has_memory(&self) -> bool {
+        !self.latency.is_empty() || !self.bandwidth.is_empty()
+    }
+
+    /// Measured peak of a pipe metric, by Nsight metric name.
+    pub fn pipe_peak(&self, metric: &str) -> Option<&PipePeak> {
+        self.pipes.iter().find(|p| p.metric == metric)
+    }
+
     /// Unloaded latency of `access` at `level`, cycles.
     pub fn latency(&self, access: &str, level: &str) -> Option<f64> {
         self.latency.iter().find(|l| l.access == access && l.level == level).and_then(|l| l.cycles)
@@ -281,9 +322,9 @@ pub fn match_calibration<'a>(cals: &'a [MemCalibration], gpu: Option<&str>, cloc
         return Err("The trace does not name its GPU, so no memory calibration can be matched.".into());
     };
     let want = norm_gpu_name(gpu);
-    let mut same: Vec<&MemCalibration> = cals.iter().filter(|c| norm_gpu_name(&c.gpu) == want).collect();
+    let mut same: Vec<&MemCalibration> = cals.iter().filter(|c| c.has_memory() && norm_gpu_name(&c.gpu) == want).collect();
     if same.is_empty() {
-        let known: Vec<&str> = cals.iter().map(|c| c.gpu.as_str()).collect();
+        let known: Vec<&str> = cals.iter().filter(|c| c.has_memory()).map(|c| c.gpu.as_str()).collect();
         return Err(format!(
             "No memory calibration for {gpu} (calibrated: {}). Run tools/mem-calibration (`memcal calibrate`) on this GPU to add one; \
              until then bytes, active time, hit rates and measured latencies are shown without expected values.",
@@ -321,6 +362,13 @@ pub fn match_calibration<'a>(cals: &'a [MemCalibration], gpu: Option<&str>, cloc
          Calibrate with the trace's clock setting (GPU Trace locks the GPC clock to base; a CUDA context lowers the VRAM clock).",
         why.join("; ")
     ))
+}
+
+/// The math-pipe peaks of `gpu`: the newest calibration of that GPU with pipe results. Peaks are instructions per
+/// cycle, so unlike the memory rule the clocks are not compared.
+pub fn match_pipe_calibration<'a>(cals: &'a [MemCalibration], gpu: Option<&str>) -> Option<&'a MemCalibration> {
+    let want = norm_gpu_name(gpu.filter(|g| !g.trim().is_empty())?);
+    cals.iter().filter(|c| !c.pipes.is_empty() && norm_gpu_name(&c.gpu) == want).max_by(|a, b| a.created.cmp(&b.created))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2157,6 +2205,7 @@ mod tests {
                     &[],
                 ),
             ],
+            pipes: Vec::new(),
         }
     }
 
@@ -2341,7 +2390,12 @@ mod tests {
 
     /// The newest embedded RTX 5090 result (file names end in the date).
     fn newest_5090() -> (&'static str, &'static str) {
-        *BUILTIN_CALIBRATIONS.iter().filter(|(n, _)| n.contains("rtx-5090")).max_by_key(|(n, _)| *n).expect("RTX 5090 result embedded")
+        // the newest memory calibration (a pipes-only result has no latency or bandwidth)
+        *BUILTIN_CALIBRATIONS
+            .iter()
+            .filter(|(n, j)| n.contains("rtx-5090") && parse_calibration(j, n).is_ok_and(|c| c.has_memory()))
+            .max_by_key(|(n, _)| *n)
+            .expect("RTX 5090 result embedded")
     }
 
     #[test]
@@ -2377,6 +2431,65 @@ mod tests {
         assert!((p - 0.25).abs() < 0.01 && (b - 1.0).abs() < 0.01, "{p} {b}");
         assert!(calibrations().iter().any(|x| x.gpu == c.gpu));
         assert!(parse_calibration("{}", "x").is_err());
+    }
+
+    #[test]
+    fn pipes_only_result_gives_pipe_peaks_not_memory() {
+        let json = r#"{"gpu": "NVIDIA GeForce RTX 5090", "created": "2026-12-01", "device": {"sm_count": 170},
+            "clocks": {"gpc_mhz": {"median": 2017.5}, "vram_mhz": {"median": 13988.0}},
+            "calibration": {"latency": {}, "bandwidth": {}, "pipes": {
+                "SM FMA Pipe Throughput": {"case": "pipe_ffma_u16", "instruction": "FFMA", "peak_warp_inst_per_clk_per_sm": {"median": 4.0}},
+                "SM XU Pipe Throughput": {"case": "pipe_rsq_u16", "peak_warp_inst_per_clk_per_sm": {"median": 0.5}},
+                "SM Uniform Pipe Active": {"case": "x", "peak_warp_inst_per_clk_per_sm": {"n": 0}}}}}"#;
+        let p = parse_calibration(json, "pipes.json").unwrap();
+        assert!(!p.has_memory());
+        assert_eq!(p.pipes.len(), 2, "a peak without a median is skipped");
+        assert_eq!(p.pipe_peak("SM FMA Pipe Throughput").map(|x| (x.peak_ipc, x.instruction.as_deref())), Some((4.0, Some("FFMA"))));
+        let mem = cal();
+        let cals = vec![mem.clone(), p.clone()];
+        let clocks = TraceClocks { gpc_lock_mhz: Some(2017.5), vram_mhz: Some(13788.0) };
+        assert_eq!(match_calibration(&cals, Some("NVIDIA GeForce RTX 5090"), clocks).unwrap().created, "2026-11-19", "pipes-only file is no memory calibration");
+        assert_eq!(match_pipe_calibration(&cals, Some("nvidia  geforce rtx 5090")).unwrap().created, "2026-12-01", "pipes match by name, any clock");
+        assert!(match_pipe_calibration(&cals, Some("NVIDIA GeForce RTX 4090")).is_none());
+        assert!(match_pipe_calibration(&[mem], Some("NVIDIA GeForce RTX 5090")).is_none(), "no pipe results");
+
+        // lanes: busy SM-cycles per µs (pipe scale) and % of peak both turn into instructions per cycle per SM
+        let stall = crate::StallScale::new(Some(170), Some(2000.0));
+        let lane = |name: &str, scale: crate::LaneScale, unit: &str| crate::ViewLane {
+            lane: crate::LaneSpec { metric_index: 1, sub_index: 0, scale },
+            metric_name: name.into(),
+            label: name.into(),
+            unit: unit.into(),
+            max_value: 100.0,
+            color: None,
+            sums: false,
+            pass_unit: unit.into(),
+            peak_ipc: None,
+            ipc_per_value: None,
+        };
+        let mut views = vec![crate::MetricView {
+            id: "compute".into(),
+            label: "Compute".into(),
+            description: String::new(),
+            groups: vec![crate::ViewGroup {
+                id: "cp_pipes".into(),
+                label: "pipes".into(),
+                stacked: false,
+                lanes: vec![
+                    lane("SM FMA Pipe Throughput", crate::LaneScale::Pipe, "cycles/µs"),
+                    lane("SM XU Pipe Throughput", crate::LaneScale::None, "% of peak"),
+                    lane("SM ALU Pipe Throughput", crate::LaneScale::Pipe, "cycles/µs"),
+                ],
+                stats: vec![],
+            }],
+        }];
+        crate::apply_pipe_peaks(&mut views, &p, &stall);
+        let l = &views[0].groups[0].lanes;
+        // FMA at 50 %: 0.5 × 170 SMs × 2000 cycles/µs busy → 2 instructions per cycle per SM
+        assert!((170_000.0 * l[0].ipc_per_value.unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(l[0].peak_ipc, Some(4.0));
+        assert!((50.0 * l[1].ipc_per_value.unwrap() - 0.25).abs() < 1e-12, "XU 50 % of 0.5");
+        assert!(l[2].peak_ipc.is_none() && l[2].ipc_per_value.is_none(), "ALU not measured");
     }
 
     #[test]

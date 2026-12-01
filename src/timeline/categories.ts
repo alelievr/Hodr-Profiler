@@ -33,6 +33,8 @@ export interface ResolvedSeries {
   detail: string;
   /** Second tooltip value (value × factor, unit), or null. */
   alt: { factor: number; unit: string } | null;
+  /** Measured pipe peak (value × perValue = instructions per cycle per SM), or null. */
+  ipc: { perValue: number; peak: number } | null;
 }
 
 export type ResolvedRowKind = "lines" | "stacked" | "bars";
@@ -123,7 +125,8 @@ export function resolveCategories(defs: readonly CategoryDef[] | null | undefine
       const rgb = parseColor(s.color) ?? CATEGORY_PALETTE[i % CATEGORY_PALETTE.length];
       const maxValue = s.maxValue > 0 && isFinite(s.maxValue) ? s.maxValue : 1;
       const alt = s.alt && s.alt.factor > 0 && isFinite(s.alt.factor) ? { factor: s.alt.factor, unit: s.alt.unit ?? "" } : null;
-      return { key: s.key, name: s.name, unit: s.unit ?? "", maxValue, inv: 1 / maxValue, rgb, u32: packRGBA(rgb[0], rgb[1], rgb[2], 1), detail: s.detail ?? "", alt };
+      const ipc = s.ipc && s.ipc.peak > 0 && isFinite(s.ipc.perValue) ? { perValue: s.ipc.perValue, peak: s.ipc.peak } : null;
+      return { key: s.key, name: s.name, unit: s.unit ?? "", maxValue, inv: 1 / maxValue, rgb, u32: packRGBA(rgb[0], rgb[1], rgb[2], 1), detail: s.detail ?? "", alt, ipc };
     });
     const valid = (l: number[] | undefined) => (l ?? []).filter((i) => Number.isInteger(i) && i >= 0 && i < series.length);
     const norm = !!d.normalize;

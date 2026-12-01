@@ -1,0 +1,139 @@
+#version 460
+// Math-pipe throughput (group "pipes"): every thread runs CHAINS independent dependency chains of one
+// operation, UNROLL steps per chain per loop iteration (CHAINS x UNROLL operations per thread per iteration,
+// 128 or 256; loop overhead ~3 instructions). Full occupancy, one wave of workgroups. Operands come from push
+// constants (runtime values), so nothing folds at compile time. Every operation is built with UNROLL 16 and 32:
+// the difference of the two static instruction mixes is exactly the SASS of 128 operations per thread (the
+// prologue and epilogue cancel). One -D selects the operation:
+//   OP_FFMA    x = fma(x, a, b)                      float        FFMA        (FMA pipe: heavy + lite)
+//   OP_IMAD    x = x * a + b                         uint         IMAD        (FMA heavy pipe)
+//   OP_IADD3   x_k = x_k + x_k+1 + b                 uint         IADD3       (ALU pipe)
+//   OP_LOP3    x_k = x_k ^ (x_k+1 & x_k+2)           uint         LOP3        (ALU pipe)
+//   OP_FMNMX   x_k = max(x_k, x_k+1)                 float        FMNMX       (ALU pipe)
+//   OP_RSQ     x = inversesqrt(x)                    float        MUFU.RSQ    (XU pipe)
+//   OP_EX2     x = exp2(-x)                          float        MUFU.EX2    (XU pipe)
+//   OP_UNIFORM u_k = u_k + u_k+1 + b on warp-uniform values         UIADD3      (uniform pipe)
+//   OP_I64     x_k = x_k + x_k+1 + b                 uint64       IADD3 pair  (ALU, 64-bit)
+//   OP_F64MNMX x_k = max(x_k, x_k+1)                 double       DMNMX       (ALU 64-bit?)
+//   OP_MIX     FFMA and IADD3 interleaved (issue-bound: two pipes share the scheduler)
+// Which SASS each one really becomes is read back from the trace (gpu_trace.get_shader_analysis
+// instruction_mix), not assumed.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+#ifdef OP_I64
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#endif
+layout(local_size_x = 256) in;
+
+#define CHAINS 8
+#ifndef UNROLL
+#define UNROLL 16
+#endif
+#define NEXT(k) (((k) + 1) % CHAINS)
+#define NEXT2(k) (((k) + 2) % CHAINS)
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    uint sink;
+#if defined(OP_FFMA) || defined(OP_RSQ) || defined(OP_EX2) || defined(OP_FMNMX)
+    float a = uintBitsToFloat(pc.a), b = uintBitsToFloat(pc.b);
+    float x[CHAINS];
+    [[unroll]] for (int k = 0; k < CHAINS; k++) x[k] = 1.0 + float((t * 7u + uint(k)) & 1023u) * (1.0 / 1024.0);
+    for (uint i = 0u; i < pc.iters; i++) {
+        [[unroll]] for (int s = 0; s < UNROLL; s++) {
+            [[unroll]] for (int k = 0; k < CHAINS; k++) {
+#if defined(OP_FFMA)
+                x[k] = fma(x[k], a, b);
+#elif defined(OP_RSQ)
+                x[k] = inversesqrt(x[k]);
+#elif defined(OP_EX2)
+                x[k] = exp2(-x[k]);
+#else
+                x[k] = max(x[k], x[NEXT(k)]);
+#endif
+            }
+        }
+#if defined(OP_FMNMX)
+        x[0] -= a;  // keeps the chains from settling into a fixed point the compiler could exploit
+#endif
+    }
+    float f = 0.0;
+    [[unroll]] for (int k = 0; k < CHAINS; k++) f += x[k];
+    sink = floatBitsToUint(f);
+#elif defined(OP_IMAD) || defined(OP_IADD3) || defined(OP_LOP3)
+    uint x[CHAINS];
+    [[unroll]] for (int k = 0; k < CHAINS; k++) x[k] = t * 2654435761u + uint(k) * 40503u;
+    for (uint i = 0u; i < pc.iters; i++) {
+        [[unroll]] for (int s = 0; s < UNROLL; s++) {
+            [[unroll]] for (int k = 0; k < CHAINS; k++) {
+#if defined(OP_IMAD)
+                x[k] = x[k] * pc.a + pc.b;
+#elif defined(OP_IADD3)
+                x[k] = x[k] + x[NEXT(k)] + pc.b;
+#else
+                x[k] = x[k] ^ (x[NEXT(k)] & x[NEXT2(k)]);
+#endif
+            }
+        }
+    }
+    sink = 0u;
+    [[unroll]] for (int k = 0; k < CHAINS; k++) sink ^= x[k];
+#elif defined(OP_UNIFORM)
+    // Only push constants and the loop counter feed the chains: warp-uniform values (uniform datapath).
+    uint u[CHAINS];
+    [[unroll]] for (int k = 0; k < CHAINS; k++) u[k] = pc.a + uint(k) * 40503u;
+    for (uint i = 0u; i < pc.iters; i++) {
+        [[unroll]] for (int s = 0; s < UNROLL; s++) {
+            [[unroll]] for (int k = 0; k < CHAINS; k++) u[k] = u[k] + u[NEXT(k)] + pc.b;
+        }
+    }
+    sink = t;
+    [[unroll]] for (int k = 0; k < CHAINS; k++) sink ^= u[k];
+#elif defined(OP_I64)
+    uint64_t b64 = uint64_t(pc.b) | (uint64_t(pc.a) << 32);
+    uint64_t x[CHAINS];
+    [[unroll]] for (int k = 0; k < CHAINS; k++) x[k] = uint64_t(t) * 0x9E3779B97F4A7C15UL + uint64_t(k);
+    for (uint i = 0u; i < pc.iters; i++) {
+        [[unroll]] for (int s = 0; s < UNROLL; s++) {
+            [[unroll]] for (int k = 0; k < CHAINS; k++) x[k] = x[k] + x[NEXT(k)] + b64;
+        }
+    }
+    uint64_t r = 0UL;
+    [[unroll]] for (int k = 0; k < CHAINS; k++) r ^= x[k];
+    sink = uint(r) ^ uint(r >> 32);
+#elif defined(OP_F64MNMX)
+    double a = double(uintBitsToFloat(pc.a));
+    double x[CHAINS];
+    [[unroll]] for (int k = 0; k < CHAINS; k++) x[k] = double((t * 7u + uint(k)) & 1023u);
+    for (uint i = 0u; i < pc.iters; i++) {
+        [[unroll]] for (int s = 0; s < UNROLL; s++) {
+            [[unroll]] for (int k = 0; k < CHAINS; k++) x[k] = max(x[k], x[NEXT(k)]);
+        }
+        x[0] -= a;  // keeps the chains from settling into a fixed point the compiler could exploit
+    }
+    double r = 0.0;
+    [[unroll]] for (int k = 0; k < CHAINS; k++) r += x[k];
+    sink = floatBitsToUint(float(r));
+#elif defined(OP_MIX)
+    float a = uintBitsToFloat(pc.a), b = uintBitsToFloat(pc.b);
+    float x[CHAINS / 2];
+    uint y[CHAINS / 2];
+    [[unroll]] for (int k = 0; k < CHAINS / 2; k++) {
+        x[k] = 1.0 + float((t * 7u + uint(k)) & 1023u) * (1.0 / 1024.0);
+        y[k] = t * 2654435761u + uint(k) * 40503u;
+    }
+    for (uint i = 0u; i < pc.iters; i++) {
+        [[unroll]] for (int s = 0; s < UNROLL; s++) {
+            [[unroll]] for (int k = 0; k < CHAINS / 2; k++) {
+                x[k] = fma(x[k], a, b);
+                y[k] = y[k] + y[(k + 1) % (CHAINS / 2)] + pc.b;
+            }
+        }
+    }
+    sink = 0u;
+    [[unroll]] for (int k = 0; k < CHAINS / 2; k++) sink ^= floatBitsToUint(x[k]) ^ y[k];
+#else
+#error "pipe.comp: define one OP_*"
+#endif
+    if (sink == pc.d) res[pc.slot * 8u + 5u] = sink;  // pc.d = an impossible value: keeps the chains alive
+}

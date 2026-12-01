@@ -86,6 +86,29 @@ fn main() {
         code.push_str(&format!("    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.spv\")).as_slice()),\n"));
     }
     code.push_str("];\n");
+    // Math-pipe throughput variants (shaders/pipe.comp): one operation each.
+    let ops = ["ffma", "imad", "iadd3", "lop3", "fmnmx", "rsq", "ex2", "uniform", "i64", "f64mnmx", "mix"];
+    let pipe_variants: Vec<(String, &str, u32)> = ops.iter().flat_map(|op| [16u32, 32].map(|u| (format!("{op}_u{u}"), *op, u))).collect();
+    for (name, op, u) in &pipe_variants {
+        let dst = out.join(format!("pipe_{name}.spv"));
+        let status = Command::new(&exe)
+            .args(["--target-env=vulkan1.3", "-O"])
+            .arg(format!("-DOP_{}", op.to_uppercase()))
+            .arg(format!("-DUNROLL={u}"))
+            .arg("-I")
+            .arg(&dir)
+            .arg(dir.join("pipe.comp"))
+            .arg("-o")
+            .arg(&dst)
+            .status()
+            .unwrap_or_else(|e| panic!("cannot run glslc ({}): {e}", exe.display()));
+        assert!(status.success(), "glslc failed on pipe.comp OP_{op} UNROLL {u}");
+    }
+    code.push_str("/// (operation_u<unroll>, SPIR-V) of every shaders/pipe.comp variant.\npub const PIPE_OPS: &[(&str, &[u8])] = &[\n");
+    for (name, _, _) in &pipe_variants {
+        code.push_str(&format!("    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/pipe_{name}.spv\")).as_slice()),\n"));
+    }
+    code.push_str("];\n");
     std::fs::write(out.join("bw_ld_variants.rs"), code).expect("write bw_ld_variants.rs");
 }
 

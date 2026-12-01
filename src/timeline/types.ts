@@ -204,6 +204,9 @@ export interface CategorySeries {
   detail?: string;
   /** Second value in the tooltip: value × factor in `unit` (e.g. % of warp slots → warps per SM). */
   alt?: { factor: number; unit: string };
+  /** Issue / math pipe lanes with a measured peak: value × `perValue` = warp instructions per cycle per SM, of at most
+   *  `peak` (tools/mem-calibration group "pipes"). */
+  ipc?: { perValue: number; peak: number };
 }
 
 /** One expanded lane row of a category (override of the default layout given by `CategoryDef.kind`). */

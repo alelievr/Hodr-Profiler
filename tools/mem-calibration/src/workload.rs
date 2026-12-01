@@ -32,7 +32,7 @@ pub const CONST_SIZES: [u64; 7] = [KB, 2 * KB, 4 * KB, 8 * KB, 16 * KB, 32 * KB,
 const TEX_W: u32 = 16384;
 const TEX_H: u32 = 12800;
 
-pub const GROUPS: [&str; 8] = ["lat_global", "lat_misc", "lat_tex_a", "lat_tex_b", "bw", "bw_l1", "bw_l2", "bw_vram"];
+pub const GROUPS: [&str; 9] = ["lat_global", "lat_misc", "lat_tex_a", "lat_tex_b", "bw", "bw_l1", "bw_l2", "bw_vram", "pipes"];
 
 include!(concat!(env!("OUT_DIR"), "/bw_ld_variants.rs"));
 
@@ -40,7 +40,7 @@ include!(concat!(env!("OUT_DIR"), "/bw_ld_variants.rs"));
 pub struct CaseInfo {
     pub id: String,
     pub group: String,
-    /// "latency" | "bandwidth"
+    /// "latency" | "bandwidth" | "pipe"
     pub kind: String,
     /// global_ld | global_ld_rw | tex_fetch | tex_nearest | tex_linear | shared_ld | const_ld |
     /// bw_global_128 | bw_global_strided | bw_shared_128 | bw_shared_32 | bw_tex_fetch_rgba32f | bw_tex_linear_rgba8
@@ -61,6 +61,10 @@ pub struct CaseInfo {
     pub bytes_per_iter: u64,
     /// Bandwidth cases: 32 B sectors touched per loop iteration (all threads).
     pub sectors_per_iter: u64,
+    /// Pipe cases: warp-level source operations per loop iteration (all warps; shaders/pipe.comp runs 128 per
+    /// thread per iteration). The SASS they compile to is read from the trace (instruction mix).
+    #[serde(default)]
+    pub ops_per_iter: u64,
     pub pre_op: String,
     pub expected_level: String,
     pub bank_conflict_ways: u32,
@@ -266,6 +270,11 @@ const P_BW_TEX: usize = 13;
 /// First pipeline of the shaders/bw_ld.comp variants (BW_LD order).
 const P_BW_LD0: usize = 14;
 
+/// Pipeline of a shaders/pipe.comp variant ("ffma_u16"; after the bw_ld variants).
+fn op_pipe(op: &str) -> Result<usize> {
+    PIPE_OPS.iter().position(|(n, _)| *n == op).map(|i| P_BW_LD0 + BW_LD.len() + i).with_context(|| format!("no pipe.comp operation {op}"))
+}
+
 fn ld_pipe(variant: &str) -> Result<usize> {
     BW_LD.iter().position(|(n, _)| *n == format!("bw_ld_{variant}")).map(|i| P_BW_LD0 + i).with_context(|| format!("no bw_ld variant {variant}"))
 }
@@ -298,6 +307,9 @@ fn pipelines(gpu: &Gpu) -> Result<Vec<Pipeline>> {
     ];
     for (name, spv) in BW_LD {
         v.push(gpu.pipeline(&format!("memcal_{name}"), spv, &[(0, sb), res])?);
+    }
+    for (op, spv) in PIPE_OPS {
+        v.push(gpu.pipeline(&format!("memcal_pipe_{op}"), spv, &[res])?);
     }
     Ok(v)
 }
@@ -338,6 +350,7 @@ fn lat_info(group: &str, id: String, access: &str, mode: &str, footprint: u64, s
         threads: 1,
         bytes_per_iter: 0,
         sectors_per_iter: 0,
+        ops_per_iter: 0,
         pre_op: String::new(),
         expected_level: level.into(),
         bank_conflict_ways: 0,
@@ -684,6 +697,7 @@ impl Group {
                         threads: t,
                         bytes_per_iter: bpi,
                         sectors_per_iter: spi,
+                        ops_per_iter: 0,
                         pre_op: "none".into(),
                         expected_level: level.into(),
                         bank_conflict_ways: 0,
@@ -890,6 +904,7 @@ impl Group {
                             threads,
                             bytes_per_iter,
                             sectors_per_iter: bytes_per_iter / 32,
+                            ops_per_iter: 0,
                             pre_op: "none".into(),
                             expected_level: level.into(),
                             bank_conflict_ways: 0,
@@ -905,6 +920,63 @@ impl Group {
                     });
                 }
                 buffers.push(src);
+            }
+            "pipes" => {
+                // Math-pipe throughput (shaders/pipe.comp): one operation per case, full occupancy, one wave.
+                let full = (gpu.warps_per_sm / 8).max(1);
+                let f = |x: f32| x.to_bits();
+                // (operation, target pipe, push constants a, b)
+                let specs: [(&str, &str, u32, u32); 11] = [
+                    ("ffma", "FMA", f(0.9999), f(1e-4)),
+                    ("imad", "FMAHeavy", 1664525, 1013904223),
+                    ("iadd3", "ALU", 0, 0x9E37_79B9),
+                    ("lop3", "ALU", 0, 0),
+                    ("fmnmx", "ALU", f(0.5), 0),
+                    ("rsq", "XU", 0, 0),
+                    ("ex2", "XU", 0, 0),
+                    ("uniform", "Uniform", 0x1234_5678, 0x9E37_79B9),
+                    ("i64", "ALU 64-bit", 0x0123_4567, 0x9E37_79B9),
+                    ("f64mnmx", "ALU 64-bit", f(0.5), 0),
+                    ("mix", "Issue", f(0.9999), 0x9E37_79B9),
+                ];
+                for ((op, target, a, b), unroll) in specs.iter().flat_map(|s| [16u64, 32].map(|u| (*s, u))) {
+                    let pipe = op_pipe(&format!("{op}_u{unroll}"))?;
+                    let regs = pipes[pipe].regs;
+                    let per_sm = regs.map_or(full, |r| ((65536 / (r.max(1) * 32)).min(gpu.warps_per_sm) / 8).max(1)).min(full);
+                    let groups = sms * per_sm;
+                    let threads = groups as u64 * 256;
+                    cases.push(Case {
+                        info: CaseInfo {
+                            id: format!("pipe_{op}_u{unroll}"),
+                            group: name.into(),
+                            kind: "pipe".into(),
+                            access: format!("pipe_{op}"),
+                            variant: format!("unroll {unroll}, {} warps/SM ({} regs)", per_sm * 8, regs.map_or("?".to_string(), |r| r.to_string())),
+                            mode: "compute".into(),
+                            footprint_bytes: 0,
+                            span_bytes: 0,
+                            nodes: 0,
+                            iters: 0,
+                            warm_n: 0,
+                            workgroups: groups,
+                            threads,
+                            bytes_per_iter: 0,
+                            sectors_per_iter: 0,
+                            ops_per_iter: threads / 32 * 8 * unroll,
+                            pre_op: "none".into(),
+                            expected_level: target.into(),
+                            bank_conflict_ways: 0,
+                            start: 0,
+                            expected_final: 0,
+                        },
+                        pipe,
+                        set: spin_set,
+                        pc: [0, 0, 0, 0, a, b, 0, u32::MAX],
+                        pre: vec![],
+                        chain: None,
+                        max_iters: u32::MAX,
+                    });
+                }
             }
             other => bail!("unknown group {other}; groups: {GROUPS:?}"),
         }
@@ -1040,7 +1112,7 @@ pub fn run(opts: &RunOptions) -> Result<()> {
     let n = group.cases.len() as u32;
     let ts = Timestamps::new(&gpu, (n * 4).max(2 * n))?;
     let kcal = |c: &Case| -> u32 {
-        if c.info.kind == "bandwidth" {
+        if c.info.kind != "latency" {
             4
         } else {
             1024.min(c.max_iters / 2).max(16)
@@ -1066,7 +1138,7 @@ pub fn run(opts: &RunOptions) -> Result<()> {
         if !(per > 0.0) {
             per = d2 / (2 * k) as f64;
         }
-        let gran = if c.info.kind == "bandwidth" { 1 } else { 64 };
+        let gran = if c.info.kind != "latency" { 1 } else { 64 };
         let iters = ((target_ns / per) as u64 / gran * gran).max(gran).min(c.max_iters as u64).max(1) as u32;
         c.info.iters = iters;
         calibration.push(CalibrationPoint { case: c.info.id.clone(), k1: k, d1_ns: d1, k2: 2 * k, d2_ns: d2, ns_per_iter: per, chosen_iters: iters });
@@ -1082,7 +1154,7 @@ pub fn run(opts: &RunOptions) -> Result<()> {
     for (i, c) in group.cases.iter_mut().enumerate() {
         let d = t[i * 2 + 1] - t[i * 2];
         let per = d / c.info.iters as f64;
-        let gran = if c.info.kind == "bandwidth" { 1 } else { 64 };
+        let gran = if c.info.kind != "latency" { 1 } else { 64 };
         let iters = ((target_ns / per) as u64 / gran * gran).max(gran).min(c.max_iters as u64).max(1) as u32;
         c.info.iters = iters;
         calibration[i].ns_per_iter = per;

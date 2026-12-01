@@ -31,7 +31,8 @@ export function categoryLanes(def: CategoryDef, lanesById: ReadonlyMap<string, V
 
 function seriesOf(l: ViewLane): CategorySeries {
   const detail = l.label !== l.metricName ? l.metricName : "";
-  return { key: laneKey(l.lane), name: l.label, unit: l.unit, maxValue: l.maxValue > 0 ? l.maxValue : 1, color: l.color ?? undefined, detail };
+  const ipc = l.peakIpc && l.ipcPerValue ? { perValue: l.ipcPerValue, peak: l.peakIpc } : undefined;
+  return { key: laneKey(l.lane), name: l.label, unit: l.unit, maxValue: l.maxValue > 0 ? l.maxValue : 1, color: l.color ?? undefined, detail, ipc };
 }
 
 /** One view group as a timeline category: stacked (stall cycles) → one stacked row up to the full scale; otherwise

@@ -54,11 +54,15 @@ impl Store {
         Ok(TraceClocks { gpc_lock_mhz: q("GPC Frequency", 0.9)?, vram_mhz: q("VRAM Frequency", 0.5)? })
     }
 
+    /// The GPU name the trace recorded.
+    pub fn trace_gpu_name(&self, id: TraceId) -> Result<Option<String>> {
+        Ok(self.conn.prepare_cached("SELECT gpu_name FROM traces WHERE trace_id = ?")?.query_row(params![id], |r| r.get(0)).optional()?.flatten())
+    }
+
     /// The memory calibration that applies to the trace (`model::calibrations()` by GPU name, clocks within the
     /// calibration's tolerances), or why none does.
     pub fn memory_calibration(&self, id: TraceId) -> Result<std::result::Result<MemCalibration, String>> {
-        let gpu: Option<String> =
-            self.conn.prepare_cached("SELECT gpu_name FROM traces WHERE trace_id = ?")?.query_row(params![id], |r| r.get(0)).optional()?.flatten();
+        let gpu = self.trace_gpu_name(id)?;
         let clocks = self.trace_clocks(id)?;
         let cals = model::calibrations();
         Ok(model::match_calibration(&cals, gpu.as_deref(), clocks).cloned())
@@ -167,6 +171,8 @@ pub(crate) fn add_memory_view_groups(view: &mut MetricView, catalog: &[CatalogMe
         color: None,
         sums: false,
         pass_unit: unit.to_string(),
+        peak_ipc: None,
+        ipc_per_value: None,
     };
     let has = |name: &str| catalog.iter().any(|m| m.name == name);
     let mut achieved = Vec::new();
@@ -190,6 +196,8 @@ pub(crate) fn add_memory_view_groups(view: &mut MetricView, catalog: &[CatalogMe
                 color: None,
                 sums: false,
                 pass_unit: "cycles".into(),
+                peak_ipc: None,
+                ipc_per_value: None,
             });
             if let Some(l) = model::mem_lane(exp) {
                 lat.push(lane(l.index, l.label, l.unit, max_lat));

@@ -104,6 +104,11 @@ const TIP_RESIDENTS_MAX = 5;
 const ANN_TIP_W = 440;
 
 /** One tooltip line: text, optional right-aligned value and colour swatch. */
+/** Tooltip note of the pipe lanes with a measured peak ("x / max IPC"). */
+const IPC_NOTE = "IPC: warp instructions per cycle per SM / measured max on this GPU (memcal)";
+/** Instructions per cycle: 2 significant digits below 1, else 2 decimals at most ("0.062", "0.5", "4"). */
+const ipcText = (v: number): string => (v >= 1 ? String(Number(v.toFixed(2))) : String(Number(v.toPrecision(2))));
+
 interface TipLine {
   text: string;
   value?: string;
@@ -1180,7 +1185,8 @@ export class Overlay {
           value = `${approx ? "≈ " : ""}${formatValue(mean)}${u}`;
           if (shares && total > 0) value += `  ${((Math.max(0, mean) * 100) / total).toFixed(1)}% of stack`;
           else if (!approx && lo === lo && hi === hi && hi - lo > Math.abs(mean) * 0.02) value += `  [${formatValue(lo)}–${formatValue(hi)}]`;
-        }
+          if (sr.ipc) value += `  ·  ${ipcText(mean * sr.ipc.perValue)} / ${ipcText(sr.ipc.peak)} IPC`;
+        } else if (sr.ipc) value += `  ·  max ${ipcText(sr.ipc.peak)} IPC`;
         return { line: { text: sr.name, value, swatch: css(sr.rgb) } as TipLine, mean };
       });
       // stacks read best sorted (largest first); lane categories keep their lane order
@@ -1188,6 +1194,7 @@ export class Overlay {
       for (const it of items) lines.push(it.line);
       if (approxNs > 0) lines.push({ text: bucketNote(approxNs), dim: true });
       else if (env.source) lines.push({ text: SAMPLES_NOTE, dim: true });
+      if (cat.series.some((sr) => sr.ipc)) lines.push({ text: IPC_NOTE, dim: true });
       // the series present at that time in another (visible) category, e.g. the shaders resident during a stall
       const ri = cat.residentsFrom ? s.cats.cats.findIndex((c) => c.id === cat.residentsFrom) : -1;
       const renv = ri >= 0 && s.catModes[ri] !== "hidden" ? s.cats.data[ri] : null;
