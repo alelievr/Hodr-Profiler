@@ -41,7 +41,8 @@ pub const CHECK_SAMPLES: u32 = 256;
 pub const CHECK_TOLERANCE: f64 = 2e-3;
 /// Attempts per task before its series is marked failed.
 const MAX_ATTEMPTS: u32 = 3;
-/// A load limited to on-demand windows stays alive this long without requests (a worker re-open costs 8–14 s).
+/// A load limited to on-demand windows stays alive this long after its last queued work or result (a worker re-open
+/// costs 8–14 s). Requests that queue nothing (already stored, queued, or given up) do not extend it.
 pub const WINDOW_IDLE_EXIT: Duration = Duration::from_secs(90);
 /// Frames of the default first window when the trace has no analysis window.
 const DEFAULT_WINDOW_FRAMES: usize = 4;
@@ -446,8 +447,13 @@ struct Shared {
     paused: Arc<AtomicBool>,
     /// The bucket levels (set before the first bucket task).
     grid: std::sync::OnceLock<BucketGrid>,
-    /// Targets of the exact-value tasks (`[i0, i1)` of this list; append-only).
+    /// Targets of the exact-value tasks (`[i0, i1)` of this list). Appended while exact tasks are queued or in
+    /// flight; emptied by the coordinator once none is (`exact_in_flight` 0 and no `Task::ACTIONS` task queued), so
+    /// repeated requests do not grow it for the life of the load.
     targets: Mutex<Vec<ExactTarget>>,
+    /// Exact-value tasks popped by a worker whose result the coordinator has not received yet (they hold indices
+    /// into `targets`).
+    exact_in_flight: AtomicUsize,
     /// The store's per-shader metrics (reference index → name), set once the catalog is read; each worker maps them
     /// to its own session's indices.
     reference: Mutex<Option<Arc<HashMap<u32, String>>>>,
@@ -611,6 +617,10 @@ fn worker(
                 }
                 if let Some(t) = q.pop() {
                     shared.in_flight.fetch_add(1, Ordering::SeqCst);
+                    if t.level == Task::ACTIONS {
+                        // under the queue lock: the coordinator empties `targets` only with this at 0
+                        shared.exact_in_flight.fetch_add(1, Ordering::SeqCst);
+                    }
                     break t;
                 }
                 q = shared.cv.wait_timeout(q, Duration::from_millis(200)).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
@@ -703,6 +713,7 @@ pub fn load_metrics(
         paused: Arc::clone(&control.paused),
         grid: std::sync::OnceLock::new(),
         targets: Mutex::new(Vec::new()),
+        exact_in_flight: AtomicUsize::new(0),
         reference: Mutex::new(None),
         q: Mutex::new(Queue::new()),
         cv: Condvar::new(),
@@ -712,18 +723,19 @@ pub fn load_metrics(
     let (tx, rx) = mpsc::channel::<Msg>();
 
     std::thread::scope(|scope| -> Result<LoadReport> {
-        // workers 1.. open the trace while the coordinator sets up on worker 0's connection
-        for w in 1..n_workers {
-            let (tx, shared, cancel, path) = (tx.clone(), &shared, &cancel, meta.path.as_str());
-            scope.spawn(move || worker(w, factory, path, cancel, shared, &tx, None));
-        }
         let close = |shared: &Shared| {
             lock(&shared.q).closed = true;
             shared.cv.notify_all();
         };
         let r = (|| -> Result<LoadReport> {
             progress("open", 0, 1, &format!("Opening {} in {n_workers} ngfx-mcp workers", crate::file_name(&meta.path)));
+            // worker 0's connection first (the factory's first call: the app always grants it, and may refuse the
+            // others past its process limit), then workers 1.. open the trace while the coordinator sets up on it
             let mut mcp = factory(Arc::clone(&cancel))?;
+            for w in 1..n_workers {
+                let (tx, shared, cancel, path) = (tx.clone(), &shared, &cancel, meta.path.as_str());
+                scope.spawn(move || worker(w, factory, path, cancel, shared, &tx, None));
+            }
             let opened = mcp.call(T_OPEN, json!({ "path": meta.path }))?;
             let tid = need(s(&opened, "trace_id"), "open_trace.trace_id")?.to_string();
             check()?;
@@ -761,10 +773,13 @@ pub fn load_metrics(
                 let _ = shared.grid.set(g);
             }
             let mut bqueued: HashSet<(u32, u32, u8, u32)> = HashSet::new();
+            // bucket runs given up after MAX_ATTEMPTS: not planned again by this load (a repeated view request would
+            // otherwise retry them forever and keep the load from going idle)
+            let mut bfailed: HashSet<(u32, u32, u8, u32)> = HashSet::new();
             if let (Some(g), Some(req)) = (bgrid, control.take_buckets()) {
                 let series_now: HashMap<u32, SeriesRecord> = store.metric_series(trace)?.into_iter().map(|r| (r.metric_index, r)).collect();
                 let timings_now = store.metric_timings(trace)?;
-                let n = queue_view_buckets(store, trace, &shared, &g, &req, &series_now, &timings_now, &mut bqueued, false)?;
+                let n = queue_view_buckets(store, trace, &shared, &g, &req, &series_now, &timings_now, &mut bqueued, &bfailed, false)?;
                 log::info!("metrics load: trace {trace}: {n} bucket tasks for the view before the setup");
             }
             let timings = ensure_grid(&mut ctx, store, trace)?;
@@ -873,6 +888,7 @@ pub fn load_metrics(
             let mut retired_at: Option<Instant> = None;
             let mut idle_since = Instant::now();
             let mut last_report = Instant::now() - Duration::from_secs(1);
+            let mut last_sent: Option<(&str, u64, u64, String)> = None;
             let total_planned = |series: &HashMap<u32, SeriesRecord>| -> u64 {
                 series.values().filter(|r| r.state != SeriesState::Zero).map(|_| u64::from(grid)).sum()
             };
@@ -881,6 +897,9 @@ pub fn load_metrics(
             let mut idle_planned = false;
             // exact-value targets queued or in flight: (metric, sub, target key)
             let mut ex_queued: HashSet<(u32, u32, (u8, u64, u64))> = HashSet::new();
+            // exact-value targets given up after MAX_ATTEMPTS: not planned again by this load (the UI asks again every
+            // few seconds while a value is pending; retrying them would keep the load from ever going idle)
+            let mut ex_failed: HashSet<(u32, u32, (u8, u64, u64))> = HashSet::new();
             // the newest exact request (planned again when a spot check ends) and the spot check in flight
             let mut last_exact: Option<ExactRequest> = None;
             let mut checks = SpotChecks::default();
@@ -890,7 +909,7 @@ pub fn load_metrics(
             if last_exact.is_some() || checks.wanted(store, trace)? {
                 checks.plan(store, trace, &shared)?;
                 if let Some(req) = &last_exact {
-                    let n = queue_exact(store, trace, &shared, req, &mut ex_queued, &checks.deferred)?;
+                    let n = queue_exact(store, trace, &shared, req, &mut ex_queued, &ex_failed, &checks.deferred)?;
                     log::info!("metrics load: trace {trace}: {n} exact values queued before the first request");
                 }
             }
@@ -906,23 +925,33 @@ pub fn load_metrics(
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Data("every metric worker stopped".into())),
                 };
-                if matches!(msg, Some(Msg::Page { .. } | Msg::Failed { .. } | Msg::Values { .. })) {
+                if let Some(Msg::Page { task, .. } | Msg::Failed { task, .. } | Msg::Values { task, .. }) = &msg {
                     shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if task.level == Task::ACTIONS {
+                        shared.exact_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
+                // The idle exit counts from the last request that queued work (or the last result), not from the
+                // last request: the UI repeats its requests (each pan or zoom, every few seconds while a value is
+                // pending, on each progress event), and a request with nothing to fetch must not keep the load and
+                // its ngfx-mcp workers (≈ 4-5 GiB each) alive.
                 // the newest view's buckets
                 if let (Some(g), Some(req)) = (shared.grid.get(), control.take_buckets()) {
-                    queue_view_buckets(store, trace, &shared, g, &req, &series, &timings, &mut bqueued, false)?;
-                    idle_since = Instant::now();
+                    if queue_view_buckets(store, trace, &shared, g, &req, &series, &timings, &mut bqueued, &bfailed, false)? > 0 {
+                        idle_since = Instant::now();
+                    }
                 }
                 // requests, focus, full, pass columns, pinned series
                 if let Some(ControlUpdate { requests: reqs, focus: new_focus, full: now_full, exact, series: want_series }) = control.take() {
+                    let mut queued_work = false;
                     if let Some(req) = exact {
                         if !checks.planned {
                             checks.plan(store, trace, &shared)?;
                         }
                         let t = Instant::now();
-                        let n = queue_exact(store, trace, &shared, &req, &mut ex_queued, &checks.deferred)?;
+                        let n = queue_exact(store, trace, &shared, &req, &mut ex_queued, &ex_failed, &checks.deferred)?;
                         log::debug!("metrics load: trace {trace}: exact request planned in {:.1} ms: {n} values to fetch", t.elapsed().as_secs_f64() * 1e3);
+                        queued_work |= n > 0;
                         last_exact = Some(req);
                     }
                     let mut q = lock(&shared.q);
@@ -934,6 +963,7 @@ pub fn load_metrics(
                             let one: HashSet<u32> = [m].into_iter().collect();
                             for t in plan_tasks(&[(m, rec.coverage.clone())], grid, (0, 0), &one) {
                                 q.push(t);
+                                queued_work = true;
                             }
                         }
                     }
@@ -988,6 +1018,7 @@ pub fn load_metrics(
                                     let e0 = (s0 + PAGE_SAMPLES).min(x1);
                                     if queued.insert((m, s0, e0)) {
                                         q.push(Task { priority: Priority::Urgent, metric: m, sub: 0, i0: s0, i1: e0, attempt: 0, level: Task::SAMPLES });
+                                        queued_work = true;
                                     }
                                     s0 = e0;
                                 }
@@ -996,7 +1027,9 @@ pub fn load_metrics(
                     }
                     drop(q);
                     shared.cv.notify_all();
-                    idle_since = Instant::now();
+                    if queued_work {
+                        idle_since = Instant::now();
+                    }
                 }
                 match msg {
                     Some(Msg::Values { task, rows }) => {
@@ -1040,7 +1073,7 @@ pub fn load_metrics(
                                 report.exact_checks = checks.done;
                                 report.exact_checks_failed = checks.failed;
                                 if let Some(req) = &last_exact {
-                                    queue_exact(store, trace, &shared, req, &mut ex_queued, &checks.deferred)?;
+                                    queue_exact(store, trace, &shared, req, &mut ex_queued, &ex_failed, &checks.deferred)?;
                                 }
                             }
                         }
@@ -1117,10 +1150,12 @@ pub fn load_metrics(
                             shared.cv.notify_all();
                         } else if task.is_buckets() {
                             bqueued.remove(&(task.metric, task.sub, task.level, task.i0));
+                            bfailed.insert((task.metric, task.sub, task.level, task.i0));
                         } else {
                             let t = lock(&shared.targets);
                             for x in t.get(task.i0 as usize..task.i1 as usize).unwrap_or(&[]) {
                                 ex_queued.remove(&(task.metric, task.sub, x.key()));
+                                ex_failed.insert((task.metric, task.sub, x.key()));
                             }
                             if task.priority == Priority::ExactCheck || checks.pending_metric(task.metric) {
                                 drop(t);
@@ -1198,6 +1233,13 @@ pub fn load_metrics(
                 // the window is stored once no window task is left: plan the derivation checks
                 let (empty, has_window, only_idle_left) = {
                     let q = lock(&shared.q);
+                    // no exact task queued or in flight: nothing addresses the target list, free it (under the queue
+                    // lock, which workers hold when they pop a task and count it in `exact_in_flight`)
+                    let mut targets = lock(&shared.targets);
+                    if !targets.is_empty() && shared.exact_in_flight.load(Ordering::SeqCst) == 0 && !q.tasks.iter().any(|t| t.7 == Task::ACTIONS) {
+                        *targets = Vec::new();
+                    }
+                    drop(targets);
                     (q.tasks.is_empty(), q.tasks.iter().any(|t| matches!(t.0, Priority::Urgent | Priority::Window)), q.tasks.iter().all(|t| t.0 >= Priority::IdleCoarse))
                 };
                 let busy = shared.in_flight.load(Ordering::SeqCst) > 0;
@@ -1207,7 +1249,7 @@ pub fn load_metrics(
                     if let Some(g) = shared.grid.get() {
                         let lanes: Vec<model::LaneSpec> = store.metric_views(trace)?.iter().flat_map(|v| v.groups.iter().flat_map(|gr| gr.lanes.iter().map(|l| l.lane))).collect();
                         let req = BucketRequest { lanes, t0: 0.0, t1: g.end_ns, want: model::TARGET_VIEW_BUCKETS };
-                        let n = queue_view_buckets(store, trace, &shared, g, &req, &series, &timings, &mut bqueued, true)?;
+                        let n = queue_view_buckets(store, trace, &shared, g, &req, &series, &timings, &mut bqueued, &bfailed, true)?;
                         log::info!("metrics load: trace {trace}: idle: {n} bucket tasks for the other views");
                     }
                 }
@@ -1241,18 +1283,26 @@ pub fn load_metrics(
                     };
                     let phase = if !full { "window" } else { phase };
                     let workers_txt = format!("{} of {n_workers} workers", ready.max(1).min(alive.max(1)));
-                    if full {
-                        progress(phase, stored.min(total), total, &format!("{done_series}/{} metrics · {workers_txt}", series.len()));
+                    let now = if full {
+                        (phase, stored.min(total), total, format!("{done_series}/{} metrics · {workers_txt}", series.len()))
                     } else {
                         // on demand: the requested work (buckets, windows, pass values) done out of done + queued
                         let queued_units: u64 = lock(&shared.q).tasks.iter().map(|k| u64::from(k.5.saturating_sub(k.2))).sum();
                         let done_units = report.buckets_fetched + report.samples_fetched + report.action_values_fetched;
-                        progress(
+                        (
                             phase,
                             done_units,
                             done_units + queued_units,
-                            &format!("{} buckets · {} samples · {} Nsight values · {workers_txt}", report.buckets_fetched, report.samples_fetched, report.action_values_fetched),
-                        );
+                            format!("{} buckets · {} samples · {} Nsight values · {workers_txt}", report.buckets_fetched, report.samples_fetched, report.action_values_fetched),
+                        )
+                    };
+                    // only what changed: the UI refreshes its views and asks again for what is pending on each event,
+                    // so an idle load repeating the same progress would keep it busy (and, before the idle rule
+                    // counted queued work only, alive). 250 ms is above the job reporter's throttle, so the last
+                    // state sent is the last one shown.
+                    if last_sent.as_ref() != Some(&now) {
+                        progress(now.0, now.1, now.2, &now.3);
+                        last_sent = Some(now);
                     }
                 }
                 // done?
@@ -1417,8 +1467,8 @@ pub fn view_buckets_pending(store: &store::Store, trace: TraceId, req: &BucketRe
 
 /// Queue a view's bucket runs (`crate::buckets::plan_view_buckets`): lanes whose samples cover the span, or known
 /// zero, are skipped (the samples serve them). A view request (`idle` false) first drops the queued buckets of the
-/// previous view (the newest view wins); the idle plan (the other views) goes at the idle priorities. Returns the
-/// tasks queued.
+/// previous view (the newest view wins); the idle plan (the other views) goes at the idle priorities. Runs in
+/// `failed` (given up by this load) are not queued again. Returns the tasks queued.
 #[allow(clippy::too_many_arguments)]
 fn queue_view_buckets(
     store: &store::Store,
@@ -1429,6 +1479,7 @@ fn queue_view_buckets(
     series: &HashMap<u32, SeriesRecord>,
     timings: &[(f64, f64)],
     bqueued: &mut HashSet<(u32, u32, u8, u32)>,
+    failed: &HashSet<(u32, u32, u8, u32)>,
     idle: bool,
 ) -> Result<usize> {
     let plan = view_bucket_plan(store, trace, grid, req, series, timings)?;
@@ -1442,7 +1493,8 @@ fn queue_view_buckets(
     }
     let mut n = 0;
     for p in plan {
-        if !bqueued.insert((p.metric, p.sub, p.level, p.b0)) {
+        let key = (p.metric, p.sub, p.level, p.b0);
+        if failed.contains(&key) || !bqueued.insert(key) {
             continue;
         }
         q.brank.insert((p.metric, p.sub), p.rank);
@@ -1464,13 +1516,14 @@ fn queue_view_buckets(
 /// request wins: a selection change deprioritises the old selection), then queue what is still pending, in request
 /// order: per block, the passes in order with every lane of a pass before the next pass (a table row fills at once),
 /// then the block's time ranges. Lanes whose stall metric awaits its spot check (`deferred`) are planned again once
-/// it ends. Returns the targets queued.
+/// it ends; targets in `failed` (given up by this load) are not planned again. Returns the targets queued.
 fn queue_exact(
     store: &store::Store,
     trace: TraceId,
     shared: &Shared,
     req: &ExactRequest,
     queued: &mut HashSet<(u32, u32, (u8, u64, u64))>,
+    failed: &HashSet<(u32, u32, (u8, u64, u64))>,
     deferred: &HashSet<u32>,
 ) -> Result<usize> {
     {
@@ -1511,8 +1564,14 @@ fn queue_exact(
             for pass in &g.passes {
                 for l in &lanes {
                     let Some(acts) = per.remove(&(*pass, l.metric_index, l.sub_index)) else { continue };
-                    let t: Vec<ExactTarget> =
-                        acts.into_iter().map(ExactTarget::Action).filter(|t| queued.insert((l.metric_index, l.sub_index, t.key()))).collect();
+                    let t: Vec<ExactTarget> = acts
+                        .into_iter()
+                        .map(ExactTarget::Action)
+                        .filter(|t| {
+                            let k = (l.metric_index, l.sub_index, t.key());
+                            !failed.contains(&k) && queued.insert(k)
+                        })
+                        .collect();
                     if !t.is_empty() {
                         planned.push((priority, l.metric_index, l.sub_index, t));
                     }
@@ -1525,7 +1584,10 @@ fn queue_exact(
                     .exact_missing_ranges(trace, l.metric_index, l.sub_index, &g.ranges)?
                     .into_iter()
                     .map(|(a, b)| ExactTarget::Range(a, b))
-                    .filter(|t| queued.insert((l.metric_index, l.sub_index, t.key())))
+                    .filter(|t| {
+                        let k = (l.metric_index, l.sub_index, t.key());
+                        !failed.contains(&k) && queued.insert(k)
+                    })
                     .collect();
                 if !t.is_empty() {
                     planned.push((priority, l.metric_index, l.sub_index, t));

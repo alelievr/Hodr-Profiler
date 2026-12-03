@@ -106,7 +106,8 @@ impl Source {
         if !path.is_file() {
             return Err(format!("no profile store at {}", path.display()));
         }
-        let cfg = duckdb::Config::default()
+        let cfg = store::duckdb_config()
+            .map_err(|e| format!("duckdb config: {e}"))?
             .access_mode(duckdb::AccessMode::ReadOnly)
             .map_err(|e| format!("duckdb config: {e}"))?;
         let conn = Connection::open_with_flags(path, cfg).map_err(|e| {

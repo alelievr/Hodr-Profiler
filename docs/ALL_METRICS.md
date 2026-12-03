@@ -146,8 +146,11 @@ The load lane (`src-tauri/src/metric_loader.rs`) runs beside the job queue and n
 - Full loads run one at a time, FIFO.
 - **On-demand loads** serve the views of a trace that has no full load running (buckets, zoomed-in windows,
   pass values, pinned series).
-  - They use `choose_workers(4 − worker processes alive, free RAM)` workers (the analysis's stall workers count).
-  - Once idle they fetch the other views' buckets, then end after 90 s without requests (`WINDOW_IDLE_EXIT`).
+  - They use `choose_workers(4 − ngfx-mcp processes alive, free RAM)` workers (every process counts: jobs, the
+    analysis's stall workers, other loads).
+  - Once idle they fetch the other views' buckets, then end 90 s after their last queued work or result
+    (`WINDOW_IDLE_EXIT`). A request that queues nothing (stored, already queued, or given up by this load after its
+    retries) does not extend it: the UI repeats its requests on each pan, zoom and progress event.
   - They are stopped when the UI leaves the trace. A bucket request with nothing to fetch starts none.
 - Requests and focus changes go to the trace's running load (`LoadControl`).
 - Loads pause (no new tasks) while a Collect job runs.
@@ -229,8 +232,9 @@ explicit full load: resumable (a restart fetches only the gaps; resumed at app s
 progress on the job UI, RAM-chosen workers. Traces loaded before keep their samples (trace 4 full, trace 5
 partial in the real store).
 
-Worker budget: on-demand loads take `choose_workers(4 − ngfx-mcp worker processes alive, free RAM)`; the analysis's
-stall workers and the loads count in one `LIVE_WORKERS`. Per-shader counters are named by each session's shader
+Worker budget: on-demand loads take `choose_workers(4 − ngfx-mcp processes alive, free RAM)`; every ngfx-mcp
+process of the app counts in one `LIVE_PROCESSES`, and extra workers (a load's after its first, the analysis's stall
+workers) start only below `model::MAX_NGFX_PROCESSES` (6). Per-shader counters are named by each session's shader
 index: every worker maps the store's reference shader names (entry point + hash) to its own session's indices, and
 the coordinator writes them in reference space, so a series never mixes two shaders (ROADMAP item done for the
 load; `AnalyzeOptions::occupancy_from_store` stays off until the analysis maps by name too).

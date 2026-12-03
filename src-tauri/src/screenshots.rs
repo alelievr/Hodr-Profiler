@@ -40,7 +40,7 @@ impl Backend {
         let r = (|| -> Result<TraceScreenshots, String> {
             let exe = self.settings().ngfx_exe_path();
             let cancel = Arc::new(AtomicBool::new(false));
-            let mut mcp = (self.mcp_factory)(exe.as_deref(), Arc::clone(&cancel)).map_err(|e| describe_mcp_error(&e))?;
+            let mut mcp: Box<dyn crate::jobs::JobMcp> = Box::new(self.open_mcp(exe.as_deref(), Arc::clone(&cancel)).map_err(|e| describe_mcp_error(&e))?);
             mcp.set_timeout_ms(READ_TIMEOUT_MS);
             let read = ingest::screenshots::read_trace_screenshots(&mut *mcp, &meta.path, &cancel).map_err(|e| describe_ingest_error(&e))?;
             drop(mcp);

@@ -28,19 +28,65 @@ use crate::backend::Backend;
 use crate::db::lock;
 use crate::jobs::{IMPORT_TIMEOUT_MS, JobEvent, JobMcp, ProgressReporter, describe_ingest_error};
 
-/// ngfx-mcp worker processes alive in the app (the loads' and the analysis's stall workers): an on-demand load leaves
-/// room for the analysis's workers so both stay within `model::DEFAULT_LOAD_WORKERS` extra processes.
-static LIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// ngfx-mcp processes alive in the app, every one: jobs' own connections (import, collect, analysis), screenshot
+/// reads, the loads' workers and the analysis's stall workers. Each holds its open trace (≈ 4-5 GiB for a large one).
+static LIVE_PROCESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Worker processes alive now (see [`LIVE_WORKERS`]).
-pub fn live_workers() -> usize {
-    LIVE_WORKERS.load(Ordering::SeqCst)
+/// ngfx-mcp processes alive now (see [`LIVE_PROCESSES`]).
+pub fn live_processes() -> usize {
+    LIVE_PROCESSES.load(Ordering::SeqCst)
 }
 
-/// Workers of an on-demand load: the default count less the worker processes already alive (an analysis's stall
-/// workers), at least one, then the RAM rule (`model::choose_workers`).
+/// Workers of an on-demand load: the default count less the ngfx-mcp processes already alive (a job's, an analysis's
+/// stall workers, other loads'), at least one, then the RAM rule (`model::choose_workers`).
 pub fn on_demand_workers(alive_elsewhere: usize, free: Option<u64>) -> usize {
     model::choose_workers(model::DEFAULT_LOAD_WORKERS.saturating_sub(alive_elsewhere).max(1), free)
+}
+
+/// Workers of a full load: the default count within what [`model::MAX_NGFX_PROCESSES`] leaves beside the processes
+/// already alive, at least one, then the RAM rule.
+pub fn full_load_workers(alive_elsewhere: usize, free: Option<u64>) -> usize {
+    model::choose_workers(model::DEFAULT_LOAD_WORKERS.min(model::MAX_NGFX_PROCESSES.saturating_sub(alive_elsewhere)).max(1), free)
+}
+
+/// One ngfx-mcp process counted in [`LIVE_PROCESSES`] until dropped.
+pub(crate) struct ProcessSlot(());
+
+impl ProcessSlot {
+    /// Always granted: a process its job or load cannot do without.
+    fn take() -> Self {
+        LIVE_PROCESSES.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+
+    /// Granted only while fewer than [`model::MAX_NGFX_PROCESSES`] run: an extra worker.
+    fn try_take() -> Option<Self> {
+        LIVE_PROCESSES.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < model::MAX_NGFX_PROCESSES).then_some(n + 1)).ok().map(|_| Self(()))
+    }
+}
+
+impl Drop for ProcessSlot {
+    fn drop(&mut self) {
+        LIVE_PROCESSES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// An ngfx-mcp connection counted in [`LIVE_PROCESSES`] while it lives (the process is killed on drop).
+pub(crate) struct CountedMcp {
+    inner: Box<dyn JobMcp>,
+    _slot: ProcessSlot,
+}
+
+impl McpCall for CountedMcp {
+    fn call(&mut self, tool: &str, args: serde_json::Value) -> ngfx_client::Result<serde_json::Value> {
+        self.inner.call(tool, args)
+    }
+}
+
+impl JobMcp for CountedMcp {
+    fn set_timeout_ms(&mut self, ms: u64) {
+        self.inner.set_timeout_ms(ms);
+    }
 }
 
 pub(crate) struct LoadHandle {
@@ -70,28 +116,6 @@ pub(crate) struct MetricLoader {
     cv: Condvar,
 }
 
-/// A job's MCP connection as a load worker's (also the analysis job's stall workers); counted in [`LIVE_WORKERS`].
-pub(crate) struct WorkerMcp(Box<dyn JobMcp>);
-
-impl WorkerMcp {
-    pub(crate) fn new(m: Box<dyn JobMcp>) -> Self {
-        LIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
-        Self(m)
-    }
-}
-
-impl Drop for WorkerMcp {
-    fn drop(&mut self) {
-        LIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl McpCall for WorkerMcp {
-    fn call(&mut self, tool: &str, args: serde_json::Value) -> ngfx_client::Result<serde_json::Value> {
-        self.0.call(tool, args)
-    }
-}
-
 /// Available physical memory (free + standby, `ullAvailPhys`), bytes (`None` when unknown).
 pub fn free_ram_bytes() -> Option<u64> {
     #[cfg(windows)]
@@ -114,6 +138,25 @@ pub fn free_ram_bytes() -> Option<u64> {
 }
 
 impl Backend {
+    /// Open an ngfx-mcp connection a job or load cannot do without (import, collect, an analysis's own, a screenshot
+    /// read, a load's first worker): always started, counted in [`LIVE_PROCESSES`].
+    pub(crate) fn open_mcp(&self, exe: Option<&std::path::Path>, cancel: Arc<AtomicBool>) -> ngfx_client::Result<CountedMcp> {
+        let slot = ProcessSlot::take();
+        Ok(CountedMcp { inner: (self.mcp_factory)(exe, cancel)?, _slot: slot })
+    }
+
+    /// Open an extra worker's ngfx-mcp connection (a load's workers after its first, an analysis's stall workers):
+    /// refused while [`model::MAX_NGFX_PROCESSES`] processes run. The caller goes on with the workers it has.
+    pub(crate) fn open_extra_mcp(&self, exe: Option<&std::path::Path>, cancel: Arc<AtomicBool>) -> ngfx_client::Result<CountedMcp> {
+        let Some(slot) = ProcessSlot::try_take() else {
+            return Err(ngfx_client::Error::Protocol(format!(
+                "not started: {} ngfx-mcp processes already running (the app's limit)",
+                model::MAX_NGFX_PROCESSES
+            )));
+        };
+        Ok(CountedMcp { inner: (self.mcp_factory)(exe, cancel)?, _slot: slot })
+    }
+
     fn next_job_id(&self) -> u64 {
         let mut st = lock(&self.jobs.state);
         st.next_id += 1;
@@ -491,8 +534,10 @@ impl Backend {
         let mut progress = ProgressReporter::new(std::sync::Arc::clone(&self.emit), h.job_id, "metrics", &meta.name);
         let full = h.control.is_full();
         let free = free_ram_bytes();
-        // an on-demand load leaves room for an analysis's stall workers (and the other loads' workers)
-        let workers = if full { model::choose_workers(model::DEFAULT_LOAD_WORKERS, free) } else { on_demand_workers(live_workers(), free) };
+        // a load leaves room for the ngfx-mcp processes already running (a job's, an analysis's stall workers, the
+        // other loads' workers); its extra workers are refused past model::MAX_NGFX_PROCESSES (open_extra_mcp)
+        let alive = live_processes();
+        let workers = if full { full_load_workers(alive, free) } else { on_demand_workers(alive, free) };
         log::info!(
             "job {}: metric load of trace {} ({}), {} workers (free RAM {:.1} GiB)",
             h.job_id,
@@ -507,10 +552,13 @@ impl Backend {
             store.set_metric_load(h.trace, "running", true, workers as u32, "").map_err(|e| e.to_string())?;
         }
         let exe = self.settings().ngfx_exe_path();
+        // the load's first connection always starts; the others only within the app's process limit (a refused
+        // worker is reported gone and the load goes on with the ones it has)
+        let first = AtomicBool::new(true);
         let factory = |cancel: Arc<AtomicBool>| -> ngfx_client::Result<Box<dyn McpCall + Send>> {
-            let mut m = (self.mcp_factory)(exe.as_deref(), cancel)?;
+            let mut m = if first.swap(false, Ordering::SeqCst) { self.open_mcp(exe.as_deref(), cancel)? } else { self.open_extra_mcp(exe.as_deref(), cancel)? };
             m.set_timeout_ms(IMPORT_TIMEOUT_MS);
-            Ok(Box::new(WorkerMcp::new(m)))
+            Ok(Box::new(m))
         };
         // the RAM floor: a worker retires when the available RAM falls under 6 GiB (model::adjust_workers)
         let opts = LoadOptions { workers, ram: Some(RamProbe(Arc::new(free_ram_bytes))), ..LoadOptions::default() };

@@ -332,6 +332,12 @@ impl Coverage {
 /// Default parallel ngfx-mcp workers of a metric load (measured: 1 → 164 s, 2 → 104 s, 4 → 56 s, 8 → 138 s for
 /// 16 full series of rt_scene trace 4).
 pub const DEFAULT_LOAD_WORKERS: usize = 4;
+/// ngfx-mcp processes the app runs at once, counting every one (jobs, screenshot reads, loads, analysis workers):
+/// each holds its open trace (≈ 4-5 GiB for a large one), and loads of several traces plus an analysis would
+/// otherwise add up with no bound. A process a job or a load cannot do without (its first) always starts; the extra
+/// workers of loads and of the analysis's stall phase start only below this (a full load's 4 workers beside a
+/// foreground job and one on-demand load).
+pub const MAX_NGFX_PROCESSES: usize = DEFAULT_LOAD_WORKERS + 2;
 /// RAM one ngfx-mcp worker holds with a 100-frame ray-tracing trace (rt_scene) open: 4.95 GB working set / 5.04 GB private at
 /// its peak while opening the trace (4.3 GB once open), measured on the trace-4 full load; rounded up.
 pub const WORKER_RAM_BYTES: u64 = 5 << 30;

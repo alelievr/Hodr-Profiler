@@ -214,6 +214,19 @@ pub(crate) fn stats_sql(x: &str) -> String {
 /// Columns of `stats_sql` output, flattened into the order `stats_from_row` reads.
 pub(crate) const STATS_COLS: &str = "n_, mean_, q_[1], q_[2], q_[3], min_, max_, sd_";
 
+/// DuckDB's memory limit for a store (buffer pool and query state; beyond it DuckDB spills to `<store>.tmp` or
+/// fails the query). DuckDB's default is 80 % of the RAM, which it keeps once used: next to the ngfx-mcp processes
+/// (≈ 4-5 GiB each) the app process would grow to tens of GiB. The stores measured are ≈ 100-200 MB.
+pub const DUCKDB_MEMORY_LIMIT: &str = "2GB";
+/// DuckDB worker threads per store at most (its default is one per core, each with its own query state).
+pub const DUCKDB_MAX_THREADS: usize = 8;
+
+/// The DuckDB configuration of every store opened from a file ([`DUCKDB_MEMORY_LIMIT`], [`DUCKDB_MAX_THREADS`]).
+pub fn duckdb_config() -> Result<duckdb::Config> {
+    let threads = std::thread::available_parallelism().map_or(DUCKDB_MAX_THREADS, |n| n.get().min(DUCKDB_MAX_THREADS));
+    Ok(duckdb::Config::default().max_memory(DUCKDB_MEMORY_LIMIT)?.threads(threads as i64)?)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -221,7 +234,7 @@ impl Store {
                 std::fs::create_dir_all(dir)?;
             }
         }
-        Self::init(Connection::open(path)?)
+        Self::init(Connection::open_with_flags(path, duckdb_config()?)?)
     }
 
     pub fn open_in_memory() -> Result<Self> {

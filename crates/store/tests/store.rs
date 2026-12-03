@@ -1613,3 +1613,24 @@ fn migrates_v7_database_with_backfill() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn file_store_limits_duckdb_memory_and_threads() {
+    let dir = std::env::temp_dir().join(format!("hodr-profiler-limits-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("p.duckdb");
+    {
+        let st = Store::open(&path).unwrap();
+        let clone = st.try_clone().unwrap();
+        for s in [&st, &clone] {
+            let (mem, threads): (String, i64) = s
+                .connection()
+                .query_row("SELECT current_setting('memory_limit'), current_setting('threads')", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            // DuckDB reports the limit in its own units ("1.8 GiB" for "2GB")
+            assert!(mem.contains("GiB") && mem.trim_end_matches(" GiB").parse::<f64>().unwrap() <= 2.0, "memory_limit {mem}");
+            assert!(threads >= 1 && threads as usize <= store::DUCKDB_MAX_THREADS, "threads {threads}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

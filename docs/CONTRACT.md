@@ -372,8 +372,9 @@ Details and numbers: docs/ALL_METRICS.md "Bucket aggregates".
   selection's Nsight values, coarse buckets of the view (level − 3), the visible rows' Nsight values, its fine
   buckets, the analysis window, checks, the rest of the requested Nsight values, focus, rest, then the other views'
   buckets (coarse, fine) when idle, retries. A new view's bucket request drops the previous view's queued buckets.
-- **Workers.** On-demand loads take `choose_workers(4 − worker processes alive, free RAM)`: the analysis's stall
-  workers and the loads share one count (`metric_loader::LIVE_WORKERS`). Per-shader metrics are mapped by shader
+- **Workers.** On-demand loads take `choose_workers(4 − ngfx-mcp processes alive, free RAM)`: every ngfx-mcp process
+  of the app shares one count (`metric_loader::LIVE_PROCESSES`), and extra workers (a load's after its first, the
+  analysis's stall workers) start only below `model::MAX_NGFX_PROCESSES` (6); a refused one is reported gone. Per-shader metrics are mapped by shader
   identity (entry point + hash) from each worker's session to the store's reference indices.
 - **Pass stats** are Nsight's values (next section).
 - **Budgets measured**: `get_metric_lanes` from buckets, a whole view's lanes over trace 4 at 1,200 buckets:

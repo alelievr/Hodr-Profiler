@@ -504,3 +504,34 @@ fn cycle_derived_sub_gets_buckets_when_its_base_is_stored() {
     // a known-zero series: its cycle-derived sub-metric is 0 everywhere (whatever its clock's coverage), not missing
     assert!(lane(&st, id, ENGINE2D, 1, 0, 200).iter().all(|v| *v == 0.0), "{:?}", &lane(&st, id, ENGINE2D, 1, 0, 200)[..4]);
 }
+
+/// Requests that queue nothing (an already stored window, a focus change), repeated as the UI does on each pan, zoom
+/// or progress event, do not keep a window-only load (and its ngfx-mcp workers) alive past its idle exit.
+#[test]
+fn repeated_requests_with_nothing_to_fetch_do_not_keep_the_load_alive() {
+    let (mut st, id) = setup();
+    let log = Arc::new(Mutex::new(Log::default()));
+    let control = Arc::new(LoadControl::new(false));
+    control.request_window(vec![VRAM], 1_000.0 * DT, 1_500.0 * DT);
+    let stop = Arc::new(AtomicBool::new(false));
+    let pinger = {
+        let (control, stop) = (Arc::clone(&control), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            while !stop.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(20) {
+                control.request_window(vec![VRAM], 1_000.0 * DT, 1_500.0 * DT);
+                control.set_focus(vec![VRAM]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    let t = std::time::Instant::now();
+    let r = run(&mut st, id, &log, 2, &control, Duration::from_millis(300));
+    let took = t.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    pinger.join().unwrap();
+    r.unwrap();
+    assert!(took < Duration::from_secs(10), "the load ended {took:?} after start despite nothing left to fetch");
+    let vram = st.metric_series(id).unwrap().into_iter().find(|r| r.metric_index == VRAM).unwrap();
+    assert!(vram.coverage.covers(1_000, 1_500), "the window itself was fetched");
+}

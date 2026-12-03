@@ -487,7 +487,7 @@ impl Backend {
         check_cancel()?;
 
         let exe = settings.ngfx_exe_path();
-        let mut mcp = (self.mcp_factory)(exe.as_deref(), Arc::clone(cancel)).map_err(|e| describe_mcp_error(&e))?;
+        let mut mcp: Box<dyn JobMcp> = Box::new(self.open_mcp(exe.as_deref(), Arc::clone(cancel)).map_err(|e| describe_mcp_error(&e))?);
         let mut report = |p: &str, d: u64, t: u64, m: &str| progress.report(p, d, t, m);
 
         // Any trace created by this job from here on is ours (one job at a time).
@@ -495,11 +495,12 @@ impl Backend {
             JobSpec::Analyze { trace_id, frames, window, .. } => {
                 mcp.set_timeout_ms(IMPORT_TIMEOUT_MS);
                 // the stall phase runs on up to 4 ngfx-mcp processes (this one included), as many as the available
-                // RAM holds once the trace is open here (model::analysis_stall_workers)
+                // RAM holds once the trace is open here (model::analysis_stall_workers) and the app's process limit
+                // allows (model::MAX_NGFX_PROCESSES: a refused worker is reported gone, the phase goes on without it)
                 let factory = |c: Arc<AtomicBool>| -> ngfx_client::Result<Box<dyn McpCall + Send>> {
-                    let mut m = (self.mcp_factory)(exe.as_deref(), c)?;
+                    let mut m = self.open_extra_mcp(exe.as_deref(), c)?;
                     m.set_timeout_ms(IMPORT_TIMEOUT_MS);
-                    Ok(Box::new(crate::metric_loader::WorkerMcp::new(m)))
+                    Ok(Box::new(m))
                 };
                 let workers = ingest::analyze::AnalysisWorkers {
                     factory: &factory,
