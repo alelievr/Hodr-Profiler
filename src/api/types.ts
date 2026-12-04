@@ -755,6 +755,13 @@ export interface PassBreakdown {
   samples: number;
   /** Some action had no known pipeline: every shader active in its window was kept. */
   mixed: boolean;
+  /** A precise selection cutting instances of the pass: their spans clipped to it ([t0, t1) ns). Those count with
+   *  Nsight's values over the clipped span; `stalls` (profiler samples) still cover them whole. Optional: older backends. */
+  clippedSpans?: [number, number][];
+  /** Values over `clippedSpans` still loading from Nsight (the figures are incomplete until 0). */
+  pending?: number;
+  /** Lanes still pending over `clippedSpans` (asked for with request_exact_values). */
+  pendingLanes?: LaneSpec[];
 }
 
 /** get_action_stalls: shader-profiler samples of one action. */

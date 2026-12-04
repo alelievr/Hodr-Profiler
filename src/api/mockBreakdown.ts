@@ -665,7 +665,7 @@ export class MockBreakdown {
     return { actionId: a, analysed, mixed: analysed && this.isMixed(a), samples: total, stalls: this.shaderStalls(perShader, samples, pm), stallScale };
   }
 
-  passBreakdown(passKey: number, frameStart?: number, frameEnd?: number, win: [number, number] | null = null): PassBreakdown {
+  passBreakdown(passKey: number, frameStart?: number, frameEnd?: number, win: [number, number] | null = null, slice: [number, number] | null = null): PassBreakdown {
     const ids = this.input.byPass.get(passKey) ?? new Uint32Array(0);
     const sel: number[] = [];
     for (const a of ids) {
@@ -677,6 +677,19 @@ export class MockBreakdown {
     const own = median(sel.map((a) => this.value(a, CLOCK_I)).filter(Number.isFinite));
     const stallScale = mockStallScale(MOCK_SMS, own ?? this.stallScale().clockMhz);
     const cycles = stallScale.clockMhz !== null;
+    // a slice of every instance (model::pass_slice): it counts over the slice's span (the mock scales cycles and
+    // counts by the slice's share; the real backend reads Nsight's values over each span)
+    const sl = slice && Number.isFinite(slice[0]) && Number.isFinite(slice[1]) ? ([Math.max(0, slice[0]), Math.min(1, slice[1])] as const) : null;
+    const sliced = sl !== null && sl[1] > sl[0] && (sl[0] > 0 || sl[1] < 1);
+    const clippedSpans: [number, number][] = [];
+    if (sliced)
+      for (const a of sel) {
+        const s0 = this.input.start[a];
+        const d = this.input.end[a] - s0;
+        if (d > 0) clippedSpans.push([s0 + sl![0] * d, s0 + sl![1] * d]);
+      }
+    const frac = (_a: number) => (sliced ? sl![1] - sl![0] : 1);
+    const smCyc = (a: number) => this.smCycles(a) * frac(a);
     const byFrame = new Map<number, number[]>();
     for (const a of sel) {
       const f = this.input.frame[a];
@@ -693,10 +706,10 @@ export class MockBreakdown {
       let stats: Stats | null;
       let unit = m.unit;
       if (m.group === "stalls" && cycles) {
-        stats = computeStats(perFrame((a) => fin(this.value(a, i)) * this.smCycles(a)));
+        stats = computeStats(perFrame((a) => fin(this.value(a, i)) * smCyc(a)));
         unit = stallScale.cycleUnit;
       } else if (COUNT_I.has(i)) {
-        stats = computeStats(perFrame((a) => fin(this.value(a, i))));
+        stats = computeStats(perFrame((a) => fin(this.value(a, i)) * frac(a)));
       } else {
         stats = computeStats(sel.map((a) => {
           const v = this.value(a, i);
@@ -705,18 +718,18 @@ export class MockBreakdown {
       }
       metrics.push({ key: { metricIndex: breakdownMetricIndex(i), subIndex: 0 }, group: m.group, name: m.name, unit, stats });
     });
-    const elapsedCycles = cycles ? computeStats(perFrame((a) => this.smCycles(a))) : null;
+    const elapsedCycles = cycles ? computeStats(perFrame((a) => smCyc(a))) : null;
     const [issueCycles, pipeCycles] = cycles
       ? mockPipeRows(
           elapsedCycles?.median ?? null,
           (name) => {
             const i = METRIC_INDEX.get(name)!;
-            const st = computeStats(perFrame((a) => (fin(this.value(a, i)) / 100) * this.smCycles(a)));
+            const st = computeStats(perFrame((a) => (fin(this.value(a, i)) / 100) * smCyc(a)));
             return st ? [st.median, st] : null;
           },
           (name) => {
             const i = METRIC_INDEX.get(name)!;
-            if (COUNT_I.has(i)) return median(perFrame((a) => fin(this.value(a, i))));
+            if (COUNT_I.has(i)) return median(perFrame((a) => fin(this.value(a, i)) * frac(a)));
             return median(sel.map((a) => this.value(a, i)).filter((v) => Number.isFinite(v) && v > 0));
           },
         )
@@ -750,6 +763,9 @@ export class MockBreakdown {
       actionsAnalysed,
       samples: total,
       mixed,
+      clippedSpans,
+      pending: 0,
+      pendingLanes: [],
     };
   }
 

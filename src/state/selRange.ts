@@ -56,6 +56,49 @@ export function scopeOf(s: { timeRange: TimeSelection | null; frameRange: [numbe
   return s.frameRange ? { frames: s.frameRange, window: null } : null;
 }
 
+/**
+ * The slice of a pass a precise selection picks, as fractions of an instance's duration: the part of the instance it
+ * overlaps most, e.g. [0.25, 0.5]. null (whole instances) for a whole-frame selection, a selection that misses the
+ * pass, or one that holds an instance whole. The Breakdown applies the slice to every instance of the pass, so a
+ * part selected in one frame gets stats over all frames.
+ */
+export function passSliceOf(
+  idx: { start: ArrayLike<number>; end: ArrayLike<number>; byPass: Map<number, ArrayLike<number>> },
+  passKey: number,
+  t: TimeSelection | null,
+): [number, number] | null {
+  if (!t || t.wholeFrames) return null;
+  const ids = idx.byPass.get(passKey);
+  if (!ids) return null;
+  let best = -1;
+  let bestOv = 0;
+  for (let i = 0; i < ids.length; i++) {
+    const a = ids[i];
+    const s = idx.start[a];
+    const e = idx.end[a];
+    if (e <= t.startNs || s >= t.endNs) continue;
+    if (s >= t.startNs && e <= t.endNs) return null;
+    const ov = Math.min(e, t.endNs) - Math.max(s, t.startNs);
+    if (ov > bestOv) {
+      bestOv = ov;
+      best = a;
+    }
+  }
+  if (best < 0) return null;
+  const s = idx.start[best];
+  const d = idx.end[best] - s;
+  if (!(d > 0)) return null;
+  const a = Math.max(0, (Math.max(s, t.startNs) - s) / d);
+  const b = Math.min(1, (Math.min(idx.end[best], t.endNs) - s) / d);
+  return b > a && (a > 0 || b < 1) ? [a, b] : null;
+}
+
+/** "25–50% of each instance". */
+export function sliceText(sl: [number, number]): string {
+  const p = (v: number) => (v * 100).toFixed(v * 100 >= 10 || v === 0 ? 0 : 1);
+  return `${p(sl[0])}–${p(sl[1])}% of each instance`;
+}
+
 /** Stable key of a scope (request de-duplication, staleness checks). */
 export function scopeKey(sc: RangeScope | null | undefined): string {
   if (!sc) return "all";

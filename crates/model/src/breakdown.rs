@@ -682,6 +682,16 @@ pub fn apply_est_cycles(stalls: &mut [ShaderStalls], by_type: &std::collections:
     }
 }
 
+/// A slice of a pass instance as fractions of its duration, clamped to `[0, 1]`: `None` when invalid or empty, or when
+/// it is the whole instance (no slicing).
+pub fn pass_slice((a, b): (f64, f64)) -> Option<(f64, f64)> {
+    if !(a.is_finite() && b.is_finite()) {
+        return None;
+    }
+    let (a, b) = (a.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+    (b > a && (a > 0.0 || b < 1.0)).then_some((a, b))
+}
+
 /// One per-action value of a pass, as read from the store: `(frame, duration ns, action id, metric key,
 /// value)`. Input of [`aggregate_pass_frames`].
 pub type PassValueRow = (u32, f64, u32, MetricKey, f64);
@@ -1173,6 +1183,17 @@ pub struct PassBreakdown {
     /// Some analysed action had no known pipeline: samples of every shader active in its time window
     /// were kept, so overlapping work may have leaked in.
     pub mixed: bool,
+    /// A slice of the pass (`get_pass_breakdown` `sliceStart / sliceEnd`): the slice's span in each instance,
+    /// `[t0, t1)` ns. Every instance counts with Nsight's values over its span and the span's duration, not the whole
+    /// instance; `stalls` (profiler samples, no timestamps) still cover the whole instances. Empty = whole instances.
+    #[serde(default)]
+    pub clipped_spans: Vec<(f64, f64)>,
+    /// Values over `clipped_spans` not stored yet (fetched on demand): the figures are incomplete until 0.
+    #[serde(default)]
+    pub pending: u32,
+    /// The lanes still pending over `clipped_spans` (what the UI asks Nsight for, `request_exact_values`).
+    #[serde(default)]
+    pub pending_lanes: Vec<crate::LaneSpec>,
 }
 
 /// `get_action_stalls`: shader-profiler samples of one action.

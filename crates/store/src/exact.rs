@@ -323,10 +323,44 @@ impl Store {
 
     /// The ranges of `ranges` whose value of `(metric, sub)` is pending (neither stored nor computable locally).
     pub fn exact_missing_ranges(&self, id: TraceId, metric: u32, sub: u32, ranges: &[(f64, f64)]) -> Result<Vec<(f64, f64)>> {
-        let mut out = Vec::new();
-        for &(a, b) in ranges {
-            if b > a && self.exact_range_value(id, metric, sub, a, b)?.is_none() {
-                out.push((a, b));
+        let valid: Vec<(f64, f64)> = ranges.iter().copied().filter(|&(a, b)| b > a).collect();
+        let local = if sub == 0 { self.local_exact_metrics(id)? } else { HashSet::new() };
+        let vals = self.exact_range_values(id, metric, sub, &valid, &local)?;
+        Ok(valid.into_iter().zip(vals).filter(|(_, v)| v.is_none()).map(|(r, _)| r).collect())
+    }
+
+    /// [`Self::exact_range_value`] of many ranges at once (one store read per call, not per range), in `ranges` order.
+    /// `local`: [`Self::local_exact_metrics`] of the trace (read once by the caller).
+    pub fn exact_range_values(&self, id: TraceId, metric: u32, sub: u32, ranges: &[(f64, f64)], local: &HashSet<u32>) -> Result<Vec<Option<Option<f64>>>> {
+        let mut out: Vec<Option<Option<f64>>> = vec![None; ranges.len()];
+        if ranges.is_empty() {
+            return Ok(out);
+        }
+        let lo = ranges.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+        let hi = ranges.iter().map(|r| r.1).fold(f64::NEG_INFINITY, f64::max);
+        // by start, then end (the store's order)
+        let stored = self.metric_range_values(id, metric, sub, lo - 0.5, hi + 0.5)?;
+        for (i, &(a, b)) in ranges.iter().enumerate() {
+            let j = stored.partition_point(|r| r.0 < a - 0.5);
+            for r in &stored[j..] {
+                if r.0 > a + 0.5 {
+                    break;
+                }
+                if (r.1 - b).abs() <= 0.5 {
+                    out[i] = Some(r.2);
+                    break;
+                }
+            }
+        }
+        if sub == 0 && local.contains(&metric) {
+            let miss: Vec<(u32, f64, f64)> = out.iter().enumerate().filter(|(_, v)| v.is_none()).map(|(i, _)| (i as u32, ranges[i].0, ranges[i].1)).collect();
+            if !miss.is_empty() {
+                let means = self.sample_means(id, &[metric], &miss)?;
+                for (i, _, _) in miss {
+                    if let Some(m) = means.get(&(i, metric)) {
+                        out[i as usize] = Some(Some(*m));
+                    }
+                }
             }
         }
         Ok(out)

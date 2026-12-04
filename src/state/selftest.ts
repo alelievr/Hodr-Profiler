@@ -1014,9 +1014,32 @@ async function until(cond: () => boolean, what: string, timeoutMs = 10000): Prom
   await until(() => app.get().rangeCyclesStatus === "idle" && app.get().rangeCycles === null, "range cleared");
   await until(() => app.get().memRangeStatus === "idle" && app.get().memRange === null, "range memory cleared");
   await until(() => app.get().atomRangeStatus === "idle" && app.get().atomRange === null, "range atomics cleared");
+  // the pass breakdown covers every analysed frame whatever frames are selected (stats need many instances)
+  const bdAll = app.get().breakdown;
   A.setFrameRange([win.frames + 5, win.frames + 9]);
-  await until(() => app.get().breakdownStatus === "ready" && JSON.stringify(app.get().breakdownFor?.range) === JSON.stringify({ frames: [win.frames + 5, win.frames + 9], window: null }), "breakdown outside the window");
-  check(app.get().breakdown!.framesAnalysed === 0, "outside the window: 0 analysed frames");
+  await sleep(150);
+  check(app.get().breakdownStatus === "ready" && app.get().breakdownFor?.range === null && !app.get().breakdownFor?.slice, "a frame range keeps the pass breakdown over all frames");
+  check(app.get().breakdown === bdAll && (bdAll?.framesAnalysed ?? 0) > 0, "frame range: no refetch, analysed frames kept");
+  // a precise selection inside an instance: that part of the pass, taken from every instance
+  {
+    const pk = tr.index.pass[a0];
+    const s = tr.index.start[a0];
+    const d = tr.index.end[a0] - s;
+    A.setTimeRange([s + 0.25 * d, s + 0.5 * d]);
+    await until(() => app.get().breakdownStatus === "ready" && !!app.get().breakdownFor?.slice, "breakdown of a slice");
+    const sl = app.get().breakdownFor!.slice!;
+    check(Math.abs(sl[0] - 0.25) < 1e-9 && Math.abs(sl[1] - 0.5) < 1e-9, `slice of the instance (${sl})`);
+    const bs = app.get().breakdown!;
+    check(bs.framesAnalysed === bdAll!.framesAnalysed && (bs.clippedSpans?.length ?? 0) > 1, "slice: one span per analysed instance, every frame");
+    const ea = bdAll!.elapsedCycles?.median;
+    const es = bs.elapsedCycles?.median;
+    check(ea === undefined || es === undefined || (es! < ea! && es! > 0), "slice: fewer SM-cycles than the whole instances");
+    check(SR.passSliceOf(tr.index, pk, { startNs: s - 1, endNs: tr.index.end[a0] + 1, wholeFrames: false }) === null, "an instance held whole = whole instances");
+    check(SR.passSliceOf(tr.index, pk, { startNs: s, endNs: s + d, wholeFrames: true }) === null, "whole frames = whole instances");
+    check(SR.sliceText([0.25, 0.5]) === "25–50% of each instance", "slice text");
+    A.setTimeRange(null);
+    await until(() => app.get().breakdownStatus === "ready" && !app.get().breakdownFor?.slice, "slice cleared");
+  }
   const nMore = BD.framesToAnalyse(tr.detail, win, [win.frames + 5, win.frames + 9], null);
   check(nMore === win.frames + 10, `Analyse N frames covers the range (${nMore})`);
   check(BD.moreFrames(tr.detail, win) === Math.min(BD.coveredFrames(tr.detail), win.frames * 2), "more frames doubles the window");

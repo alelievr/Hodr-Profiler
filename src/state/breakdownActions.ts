@@ -18,7 +18,7 @@
 import { api } from "../api/client.ts";
 import type { AnalysisState, CategoryDef as BackendCategoryDef, ExactGroup, JobProgress, OccupancyShader, StallScale, StallType, TraceId } from "../api/types.ts";
 import { setExactExtra } from "./exactActions.ts";
-import { scopeKey, scopeOf, selectionSpan } from "./selRange.ts";
+import { passSliceOf, scopeKey, scopeOf, selectionSpan } from "./selRange.ts";
 import { SHADERS_CATEGORY } from "../api/types.ts";
 import type { CategoryDef as TimelineCategoryDef, CategoryEnvelope, CategoryMode, ViewRange } from "../timeline/types.ts";
 import { app, saveUiPrefs } from "./app.ts";
@@ -567,6 +567,10 @@ export function breakdownExactGroups(s: ReturnType<typeof app.get>): ExactGroup[
   const span = selectionSpan(s);
   const rangeLanes = [...(s.rangeCycles?.pendingLanes ?? []), ...(s.memRange?.scope.pendingLanes ?? []), ...(s.atomRange?.scope.pendingLanes ?? [])];
   if (span && rangeLanes.length) out.push({ passes: [], lanes: rangeLanes, ranges: [span], tier: 0 });
+  // the selected pass's instances cut by a precise selection: Nsight's values over their clipped spans
+  const b = s.breakdown;
+  if (b && s.selection.passKey === b.passKey && b.pendingLanes?.length && b.clippedSpans?.length)
+    out.push({ passes: [], lanes: b.pendingLanes, ranges: b.clippedSpans, tier: 0 });
   const passLanes = [...(s.atomPass?.scope.pendingLanes ?? []), ...(s.memPass?.scope.pendingLanes ?? [])];
   if (s.selection.passKey !== null && passLanes.length) out.push({ passes: [s.selection.passKey], lanes: passLanes, ranges: [], tier: 1 });
   return out;
@@ -574,7 +578,7 @@ export function breakdownExactGroups(s: ReturnType<typeof app.get>): ExactGroup[
 
 /** Whether a Breakdown block waits for Nsight values. */
 export function breakdownPending(s: ReturnType<typeof app.get>): boolean {
-  return [s.rangeCycles?.pending, s.memPass?.scope.pending, s.memRange?.scope.pending, s.atomPass?.scope.pending, s.atomRange?.scope.pending].some((n) => (n ?? 0) > 0);
+  return [s.breakdown?.pending, s.rangeCycles?.pending, s.memPass?.scope.pending, s.memRange?.scope.pending, s.atomPass?.scope.pending, s.atomRange?.scope.pending].some((n) => (n ?? 0) > 0);
 }
 
 function updateBreakdownExact(): void {
@@ -585,6 +589,7 @@ function updateBreakdownExact(): void {
 /** Re-read only the Breakdown blocks still waiting for Nsight values (the load stored more of them). */
 export function refreshBreakdownPending(): void {
   const s = app.get();
+  if ((s.breakdown?.pending ?? 0) > 0) lastBdKey = "";
   if ((s.rangeCycles?.pending ?? 0) > 0) lastRangeKey = "";
   if ((s.memPass?.scope.pending ?? 0) > 0) lastMemPassKey = "";
   if ((s.memRange?.scope.pending ?? 0) > 0) lastMemRangeKey = "";
@@ -618,18 +623,22 @@ async function runBreakdown(): Promise<void> {
   const rk = scopeKey(range);
   const a = s.analysis;
   const ak = analysisKey(a);
-  const key = `${t.id}|${passKey}|${rk}|${ak}`;
+  // the pass breakdown covers every frame (stats need many instances); a precise selection inside an instance picks
+  // the slice of the pass taken from each of them
+  const slice = passKey !== null ? passSliceOf(t.index, passKey, s.timeRange) : null;
+  const key = `${t.id}|${passKey}|${slice ? slice.join("-") : "whole"}|${ak}`;
   if (passKey !== null && a.state !== "none" && key !== lastBdKey) {
     lastBdKey = key;
     const g = ++bdGen;
     app.set({ breakdownStatus: "loading" });
     const t0 = performance.now();
     breakdownStats.breakdownRequests++;
-    api.getPassBreakdown(t.id, passKey, range).then(
+    api.getPassBreakdown(t.id, passKey, null, slice).then(
       (breakdown) => {
         breakdownStats.breakdownLastMs = performance.now() - t0;
         if (g !== bdGen || app.get().trace !== t) return;
-        app.set({ breakdown, breakdownFor: { traceId: t.id, passKey, range }, breakdownStatus: "ready", breakdownError: null });
+        app.set({ breakdown, breakdownFor: { traceId: t.id, passKey, range: null, slice }, breakdownStatus: "ready", breakdownError: null });
+        updateBreakdownExact();
       },
       (e) => {
         if (g !== bdGen || app.get().trace !== t) return;

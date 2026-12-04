@@ -473,6 +473,23 @@ impl Store {
     /// [`Self::pass_breakdown`] over the pass's actions in the frame range that overlap `window` (`[t0, t1)` ns;
     /// `None` = no time filter): a precise time selection.
     pub fn pass_breakdown_in(&self, id: TraceId, pass_key: u32, frames: Option<(u32, u32)>, window: Option<(f64, f64)>) -> Result<PassBreakdown> {
+        self.pass_breakdown_slice(id, pass_key, frames, window, None)
+    }
+
+    /// [`Self::pass_breakdown_in`] over a slice of every instance: `slice = (a, b)`, fractions of the instance's
+    /// duration (`0 ≤ a < b ≤ 1`; the whole instance or an invalid slice = `None`). Each instance counts over
+    /// `[start + a·d, start + b·d)` with Nsight's value of each metric over that span (`PassBreakdown::clipped_spans`;
+    /// missing values are `pending`), so a part of the pass selected in one frame gets stats over every frame. Its
+    /// profiler samples (per shader) still cover the whole instances.
+    pub fn pass_breakdown_slice(
+        &self,
+        id: TraceId,
+        pass_key: u32,
+        frames: Option<(u32, u32)>,
+        window: Option<(f64, f64)>,
+        slice: Option<(f64, f64)>,
+    ) -> Result<PassBreakdown> {
+        let slice = slice.and_then(model::pass_slice);
         let (f0, f1) = frame_bounds(frames);
         let (w0, w1) = crate::window_bounds(window);
         let gpu: Option<Option<String>> = self
@@ -503,6 +520,9 @@ impl Store {
             .collect::<duckdb::Result<_>>()?;
         let mut found: HashMap<MetricKey, model::Stats> = HashMap::new();
         let mut elapsed_cycles = None;
+        let mut clipped_spans: Vec<(f64, f64)> = Vec::new();
+        let mut pending = 0u32;
+        let mut pending_lanes: Vec<model::LaneSpec> = Vec::new();
         // PM stall cycles per stall metric over the pass's stall-analysed actions (for the per-shader split)
         let mut pm_totals: Vec<(&str, f64)> = Vec::new();
         if !resolved.is_empty() {
@@ -527,6 +547,46 @@ impl Store {
                 for i in 0..fr.len() {
                     let key = MetricKey { metric_index: mi.value(i), sub_index: si.value(i) };
                     rows.push((fr.value(i), du.value(i), ac.value(i), key, va.value(i)));
+                }
+            }
+            // a slice of each instance: Nsight's values over the slice's span replace the whole instance's
+            if let Some((s0, s1)) = slice {
+                let acts: Vec<(u32, u32, f64, f64)> = self
+                    .conn
+                    // the instances inside the analysis windows, as the whole-instance values (bounded by its budget)
+                    .prepare_cached(
+                        "SELECT a.id, a.frame, a.start_ns, a.end_ns FROM actions a
+                         WHERE a.trace_id = ?1 AND a.pass_key = ?2 AND a.frame BETWEEN ?3 AND ?4 AND a.end_ns > ?5 AND a.start_ns < ?6
+                           AND EXISTS (SELECT 1 FROM analysis_windows w
+                                       WHERE w.trace_id = a.trace_id AND a.start_ns >= w.start_ns AND a.start_ns < w.end_ns)
+                         ORDER BY a.start_ns",
+                    )?
+                    .query_map(params![id, pass_key, f0, f1, w0, w1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<duckdb::Result<_>>()?;
+                let mut owners: Vec<(u32, u32)> = Vec::with_capacity(acts.len());
+                for (action, frame, start, end) in acts {
+                    let d = end - start;
+                    if d > 0.0 {
+                        clipped_spans.push((start + s0 * d, start + s1 * d));
+                        owners.push((action, frame));
+                    }
+                }
+                rows.clear();
+                let local = self.local_exact_metrics(id)?;
+                for k in &keys {
+                    let vals = self.exact_range_values(id, k.metric_index, k.sub_index, &clipped_spans, &local)?;
+                    let mut missing = 0u32;
+                    for (i, v) in vals.into_iter().enumerate() {
+                        match v {
+                            Some(Some(v)) if v.is_finite() => rows.push((owners[i].1, clipped_spans[i].1 - clipped_spans[i].0, owners[i].0, *k, v)),
+                            Some(_) => {}
+                            None => missing += 1,
+                        }
+                    }
+                    if missing > 0 {
+                        pending += missing;
+                        pending_lanes.push(model::LaneSpec { metric_index: k.metric_index, sub_index: k.sub_index, scale: model::LaneScale::None });
+                    }
                 }
             }
             // the clock: median of the pass's own actions, else the trace's (no clock value in range)
@@ -610,6 +670,9 @@ impl Store {
             frames_analysed: frames_analysed.clamp(0, u32::MAX as i64) as u32,
             actions_analysed: actions_analysed.clamp(0, u32::MAX as i64) as u32,
             mixed,
+            clipped_spans,
+            pending,
+            pending_lanes,
         })
     }
 

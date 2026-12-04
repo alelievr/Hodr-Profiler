@@ -222,10 +222,13 @@ pub async fn get_pass_breakdown(
     frame_end: Option<u32>,
     window_start_ns: Option<f64>,
     window_end_ns: Option<f64>,
+    slice_start: Option<f64>,
+    slice_end: Option<f64>,
 ) -> CmdResult<PassBreakdown> {
     let b = Arc::clone(&b);
     let window = store::window_of(window_start_ns, window_end_ns);
-    blocking("get_pass_breakdown", move || b.pass_breakdown(trace_id, pass_key, frame_start, frame_end, window)).await
+    let slice = slice_start.zip(slice_end);
+    blocking("get_pass_breakdown", move || b.pass_breakdown(trace_id, pass_key, frame_start, frame_end, window, slice)).await
 }
 
 #[tauri::command]

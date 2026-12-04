@@ -1313,7 +1313,9 @@ export async function mockInvoke(cmd: string, args: Args = {}): Promise<unknown>
     case "get_pass_breakdown": {
       const tr = getTrace(Number(args.traceId));
       await latency(6, 10);
-      return breakdownOf(tr).passBreakdown(Number(args.passKey), num(args.frameStart), num(args.frameEnd), windowArg(args));
+      const ss = num(args.sliceStart);
+      const se = num(args.sliceEnd);
+      return breakdownOf(tr).passBreakdown(Number(args.passKey), num(args.frameStart), num(args.frameEnd), windowArg(args), ss !== undefined && se !== undefined ? [ss, se] : null);
     }
     case "get_action_stalls": {
       const tr = getTrace(Number(args.traceId));

@@ -250,7 +250,9 @@ export const api = {
     ),
   /** Whole-trace GPU idle gaps, activity outside the app's actions and preemption evidence (cached per trace). */
   getGpuActivity: (traceId: TraceId) => call<GpuActivityCols>("get_gpu_activity", { traceId }),
-  getPassBreakdown: (traceId: TraceId, passKey: number, scope: ScopeArg) => call<PassBreakdown>("get_pass_breakdown", { traceId, passKey, ...scopeArgs(scope) }),
+  /** `slice`: a part of each instance as fractions of its duration ([0.25, 0.5]); null = whole instances. */
+  getPassBreakdown: (traceId: TraceId, passKey: number, scope: ScopeArg, slice: [number, number] | null = null) =>
+    call<PassBreakdown>("get_pass_breakdown", { traceId, passKey, ...scopeArgs(scope), ...(slice ? { sliceStart: slice[0], sliceEnd: slice[1] } : {}) }),
   getActionStalls: (traceId: TraceId, actionId: number) => call<ActionStalls>("get_action_stalls", { traceId, actionId }),
   /** "Shaders in flight": shaders with occupancy data (the category's series, shader index order). */
   getOccupancyShaders: (traceId: TraceId) => call<OccupancyShader[]>("get_occupancy_shaders", { traceId }),

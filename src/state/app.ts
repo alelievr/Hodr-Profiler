@@ -94,6 +94,8 @@ export interface BreakdownQuery {
   traceId: TraceId;
   passKey: number;
   range: RangeScope | null;
+  /** The slice of each instance (fractions of its duration) the selection picked; null = whole instances. */
+  slice?: [number, number] | null;
 }
 
 export interface AppState {

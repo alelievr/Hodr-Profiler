@@ -40,6 +40,15 @@ Decisions behind each item are in the linked docs; numbers come from measurement
   analysis's stall workers do, then turn on `AnalyzeOptions::occupancy_from_store` (occupancy phase ≈ 240 s → 0.4 s).
 - **UI cleanup** (running): app title in the top bar, Breakdown fills the width, "Selected range statistics" panel chosen
   by clicking a timeline lane (no drop-down), trace name once, trace facts and warnings out of the app bar.
+- **Breakdown order and pass slices** (2026-12-03, user: "too much information for the panel available all the time";
+  "display the stats of the selected range but over all the frames of the capture all the time"). Pass and Selection
+  blocks: verdict, then Occupancy and Divergence always shown; Stalls (cycles, per shader, instance), Pipes and
+  "Memory & atomics" (memory head, units, latency per read, access patterns, atomics in one place) are folds,
+  collapsed by default, open state remembered (`hodr.breakdown.folds`). The pass breakdown always covers every
+  analysed frame; a precise selection inside an instance picks a slice applied to every instance (Nsight values over
+  each slice span), docs/FEATURE3_PASS_BREAKDOWN.md. To check in the running app: slice load time on rt_scene
+  (instances × ~56 inputs). Pass memory / atomics still follow the selection's frames (the exact request plans pass
+  instances in the selection's frames).
 8. **Collect dialog**: show how long the metric buffer lasts at the chosen bandwidth (and how many frames that is
    at the app's last measured frame time) before capturing. `ingest::collect_verified` already recaptures when
    it overflows; its first live run from the app is still to be checked.

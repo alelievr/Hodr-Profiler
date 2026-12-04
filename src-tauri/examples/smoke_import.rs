@@ -212,7 +212,7 @@ fn analysis(b: &Backend, rx: &mpsc::Receiver<(Instant, JobEvent)>, job: u64, id:
     stats.sort_by(|a, b| b.duration_ns.median.total_cmp(&a.duration_ns.median));
     if let Some(p) = stats.first() {
         time("get_pass_breakdown", &mut || {
-            let pb = b.pass_breakdown(id, p.pass.key, None, None, None).unwrap();
+            let pb = b.pass_breakdown(id, p.pass.key, None, None, None, None).unwrap();
             format!("{} metrics, {} shaders", pb.metrics.len(), pb.stalls.len())
         });
     }
@@ -229,7 +229,7 @@ fn analysis(b: &Backend, rx: &mpsc::Receiver<(Instant, JobEvent)>, job: u64, id:
     }
     println!("top 3 passes by median duration (analysed frames):");
     for p in stats.iter().take(3) {
-        let Ok(pb) = b.pass_breakdown(id, p.pass.key, None, None, None) else { continue };
+        let Ok(pb) = b.pass_breakdown(id, p.pass.key, None, None, None, None) else { continue };
         let top_pipe = pb
             .metrics
             .iter()

@@ -1203,6 +1203,33 @@ fn stall_cycles_from_clock() {
     let out = st.range_stall_cycles(id, 50_000.0, 60_000.0).unwrap();
     assert!(out.pending == 0 && out.elapsed_sm_cycles.is_none(), "outside the data: {out:?}");
 
+    // a slice of every instance: each counts over its slice's span with Nsight's values there
+    let whole = st.pass_breakdown_slice(id, 1, None, None, Some((0.0, 1.0))).unwrap();
+    assert!(whole.clipped_spans.is_empty() && whole.pending == 0, "the whole instance is no slice");
+    assert_eq!(whole, st.pass_breakdown(id, 1, None).unwrap());
+    let all = st.pass_breakdown_slice(id, 1, None, None, Some((0.25, 0.5))).unwrap();
+    assert_eq!(all.clipped_spans, [(250.0, 500.0), (2_750.0, 3_500.0), (10_500.0, 11_000.0)], "one span per instance, every frame");
+    assert_eq!((all.pending, all.pending_lanes.len()), (12, 4), "4 inputs × 3 spans pending");
+    // action 1 alone (the window keeps only it): [2, 5 µs) → [2.75, 3.5 µs)
+    for (k, v) in [(clock.key, 1000.0), (wait.key, 3.0), (sel.key, 0.5), (alu.key, 20.0)] {
+        st.store_metric_range_values(id, k.metric_index, k.sub_index, &[(2_750.0, 3_500.0, Some(v))]).unwrap();
+    }
+    assert_eq!(st.pass_breakdown_slice(id, 1, None, None, Some((0.25, 0.5))).unwrap().pending, 8, "the other two spans");
+    let cut = st.pass_breakdown_slice(id, 1, None, Some((2_000.0, 5_000.0)), Some((0.25, 0.5))).unwrap();
+    assert_eq!((cut.clipped_spans.as_slice(), cut.pending), ([(2_750.0, 3_500.0)].as_slice(), 0));
+    assert_eq!(cut.stall_scale.clock_mhz, Some(1000.0), "the slice's own clock");
+    // Wait 3.0 × 0.75 µs × 1000 MHz × 170 (not the whole instance's 1.0 × 3 µs)
+    let w = cut.metrics[1].stats.unwrap();
+    assert!(w.n == 1 && close(w.median, 2250.0 * 170.0), "{w:?}");
+    assert!(close(cut.elapsed_cycles.unwrap().median, 750.0 * 170.0));
+    assert!(close(cut.metrics[0].stats.unwrap().median, 20.0));
+    assert!(close(cut.pipe_cycles[0].busy_cycles, 0.2 * 750.0 * 170.0), "{:?}", cut.pipe_cycles);
+    assert_eq!(cut.frames_analysed, 1);
+    assert_eq!(st.exact_missing_ranges(id, wait.key.metric_index, 0, &all.clipped_spans).unwrap(), [(250.0, 500.0), (10_500.0, 11_000.0)]);
+    assert_eq!(model::pass_slice((-1.0, 2.0)), None);
+    assert_eq!(model::pass_slice((0.5, 0.5)), None);
+    assert_eq!(model::pass_slice((0.2, 1.5)), Some((0.2, 1.0)));
+
     // timeline: the stalls lanes become cycles per µs at the median clock × SMs
     let lane = category("stalls").unwrap().lanes.iter().position(|l| l.metric == "Stalled on Wait").unwrap();
     let b = st.category_envelope(id, "stalls", 10_000.0, 12_000.0, 1, EnvelopeSource::Action).unwrap();

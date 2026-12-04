@@ -265,9 +265,10 @@ impl Backend {
         frame_start: Option<u32>,
         frame_end: Option<u32>,
         window: Option<(f64, f64)>,
+        slice: Option<(f64, f64)>,
     ) -> Result<PassBreakdown, String> {
         let frames = frame_range(frame_start, frame_end);
-        self.db.get()?.read(|s| s.pass_breakdown_in(id, pass_key, frames, window))
+        self.db.get()?.read(|s| s.pass_breakdown_slice(id, pass_key, frames, window, slice))
     }
 
     pub fn action_stalls(&self, id: TraceId, action: u32) -> Result<ActionStalls, String> {

@@ -1636,37 +1636,61 @@ span.cat-src {
 .bd-cyc {
   grid-template-columns: 112px 1fr 96px;
 }
-.bd-pipes summary {
+/* the pass's scope under the verdict: analysed frames, whole instances or the selected slice */
+.bd-scope {
+  margin: -4px 0 8px;
+  font-size: var(--fs-small);
+}
+.bd-scope b {
+  color: var(--q2);
+  font-weight: 600;
+}
+/* collapsible groups (Stalls, Pipes, Memory & atomics): one header row each, collapsed by default */
+.bd-fold {
+  border-top: 1px solid var(--border);
+}
+.bd-fold > summary {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text);
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  padding: 5px 0;
+  cursor: pointer;
+  list-style: none;
 }
-.bd-pipes summary::before {
-  content: "▸";
-  color: var(--muted);
-}
-.bd-pipes[open] summary::before {
-  content: "▾";
-}
-.bd-pipes summary::-webkit-details-marker {
+.bd-fold > summary::-webkit-details-marker {
   display: none;
 }
-.bd-pipes-head {
+.bd-fold > summary::before {
+  content: "▸";
+  width: 10px;
+  flex: none;
+  color: var(--muted);
+}
+.bd-fold[open] > summary::before {
+  content: "▾";
+}
+.bd-fold > summary:hover .bd-fold-title {
+  color: var(--accent);
+}
+.bd-fold-title {
+  flex: none;
   font-weight: 600;
   color: var(--text-strong);
 }
-/* collapsed "Math pipes" header: one row on the bar grid (marker | label | bar | value), like the other bars */
-.bd-pipes > summary.bd-pipes-row {
-  display: grid;
-  grid-template-columns: 10px 100px 1fr 74px;
-  align-items: center;
-  gap: 6px;
-  height: 17px;
+.bd-fold-hint {
+  min-width: 0;
+  font-size: var(--fs-small);
 }
-.bd-pipes-row > .bd-val {
-  white-space: nowrap;
-  color: var(--text);
+.bd-fold-body {
+  padding: 2px 0 10px 16px;
+}
+.bd-fold-note {
+  margin: 0 0 6px;
+  font-size: var(--fs-small);
+}
+.bd-fold .bd-wide {
+  border-top: none;
 }
 .bd-shader-head .bd-shader-name {
   color: var(--text-strong);

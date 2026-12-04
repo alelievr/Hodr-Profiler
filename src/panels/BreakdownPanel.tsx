@@ -30,7 +30,7 @@ import { LOW_CONFIDENCE_SAMPLES, PIPES_NOTE, SM_THROUGHPUT_METRIC, passLabelTip 
 import { useApp } from "../state/hooks.ts";
 import { selectPass } from "../state/actions.ts";
 import { backendCategories, selectShader } from "../state/breakdownActions.ts";
-import { scopeOf, selectionSpan, selectionText } from "../state/selRange.ts";
+import { scopeOf, selectionSpan, selectionText, sliceText } from "../state/selRange.ts";
 import {
   elapsedLine,
   fmtBig,
@@ -312,31 +312,78 @@ function PipeRow({ p, elapsed, unit }: { p: PipeCycles; elapsed: number | null; 
   );
 }
 
-/** "Math pipes" foldout (collapsed: the Issue stage), then SM Throughput as the busiest SM unit. Never sums pipes. */
+/** The Issue stage (shared limit of the math pipes), SM Throughput as the busiest SM unit, then every busy math
+ *  pipe. Never sums pipes. */
 function MathPipes({ issue, pipes, elapsed, unit, smThroughput }: { issue: PipeCycles | null; pipes: PipeCycles[]; elapsed: number | null; unit: string; smThroughput: number | null }) {
   // the zero rule: a pipe whose busy (and Active) cycles read 0 is not listed
   const busy = pipes.filter((p) => !showsAsZero(p.busyCycles, unit) || (p.activeCycles !== null && !showsAsZero(p.activeCycles, unit)));
-  const pct = issue && elapsed !== null && elapsed > 0 ? Math.max(0, Math.min(100, (issue.busyCycles / elapsed) * 100)) : null;
-  const value = issue ? (issue.pctOfElapsed !== null ? `Issue ${Math.round(issue.pctOfElapsed)}%` : fmtBig(issue.busyCycles)) : "–";
   return (
     <>
-      <details className="bd-details bd-pipes">
-        {/* one row like the other bars: label, bar (Issue stage busy share of the elapsed SM-cycles), value; full text in the tooltip */}
-        <summary className="bd-pipes-row" title={issue ? `${issueText(issue, elapsed, unit)}\n${issue.ops}\n\n${PIPES_NOTE}` : `Issue: no value\n\n${PIPES_NOTE}`}>
-          <span className="bd-bar-label bd-pipes-head">Math pipes</span>
-          <span className="bd-track">{pct !== null ? <span className="bd-fill" style={{ width: `${pct}%` }} /> : null}</span>
-          <span className="bd-val num">{value}</span>
-        </summary>
-        {busy.length ? busy.map((p) => <PipeRow key={p.metric} p={p} elapsed={elapsed} unit={unit} />) : <div className="dim bd-pad">No math pipe was busy.</div>}
-        <div className="dim bd-pipes-note">{PIPES_NOTE}</div>
-      </details>
+      {issue ? (
+        <div title={`${issueText(issue, elapsed, unit)}\n${issue.ops}\n\n${PIPES_NOTE}`}>
+          <PipeRow p={issue} elapsed={elapsed} unit={unit} />
+        </div>
+      ) : null}
       {smThroughput !== null ? (
         <div className="bd-kv" title="SM Throughput: the busiest SM unit's % of its peak (a max over units, not a sum of pipes)">
           <span>SM Throughput</span>
           <span className="num">{smThroughputText(smThroughput)}</span>
         </div>
       ) : null}
+      <div className="bd-subhead">Math pipes</div>
+      {busy.length ? busy.map((p) => <PipeRow key={p.metric} p={p} elapsed={elapsed} unit={unit} />) : <div className="dim bd-pad">No math pipe was busy.</div>}
+      <div className="dim bd-pipes-note">{PIPES_NOTE}</div>
     </>
+  );
+}
+
+/** Collapsed line of the Pipes fold: "Issue 34% · SM Throughput 52%". */
+function pipesHint(issue: PipeCycles | null, smThroughput: number | null): string {
+  const parts: string[] = [];
+  if (issue?.pctOfElapsed != null) parts.push(`Issue ${Math.round(issue.pctOfElapsed)}%`);
+  if (smThroughput !== null) parts.push(`SM Throughput ${smThroughputText(smThroughput)}`);
+  return parts.join(" · ");
+}
+
+// ---- folds: the Breakdown's collapsible groups (Stalls, Pipes, Memory), open state kept across sessions ----
+
+const FOLDS_KEY = "hodr.breakdown.folds";
+const folds: Record<string, boolean> = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(FOLDS_KEY) ?? "{}");
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
+})();
+
+function useFold(id: string, defaultOpen: boolean): [boolean, (open: boolean) => void] {
+  const [open, setOpen] = useState<boolean>(folds[id] ?? defaultOpen);
+  const set = (o: boolean) => {
+    if (o === open) return;
+    folds[id] = o;
+    try {
+      localStorage.setItem(FOLDS_KEY, JSON.stringify(folds));
+    } catch {
+      /* storage unavailable: the state lasts the session */
+    }
+    setOpen(o);
+  };
+  return [open, set];
+}
+
+/** A collapsible group (collapsed by default): title, a one-line summary while collapsed, the content (rendered only
+ *  while open). `id` keys the remembered open state (shared by the pass and the Selection block). */
+function Fold({ id, title, hint, defaultOpen = false, children }: { id: string; title: string; hint?: React.ReactNode; defaultOpen?: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useFold(id, defaultOpen);
+  return (
+    <details className="bd-fold" data-fold={id} open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
+      <summary>
+        <span className="bd-fold-title">{title}</span>
+        {!open && hint ? <span className="dim ellip bd-fold-hint">{hint}</span> : null}
+      </summary>
+      {open ? <div className="bd-fold-body">{children}</div> : null}
+    </details>
   );
 }
 
@@ -364,10 +411,8 @@ function SelectionBlock({ rc, spanNs, lanes, types, idle, memory }: { rc: RangeC
         <div className="dim bd-pad pending" title="The span's SM cycles use Nsight's value of each metric over the whole span (one Nsight call per metric); no estimate is shown meanwhile.">
           Selection: … Nsight values for the span loading ({rc.pending} metric{rc.pending === 1 ? "" : "s"} left)
         </div>
-        <div className="bd-flow">
-          {idle}
-          {memory}
-        </div>
+        {idle}
+        {memory}
       </>
     );
   const cover =
@@ -380,31 +425,38 @@ function SelectionBlock({ rc, spanNs, lanes, types, idle, memory }: { rc: RangeC
     return (
       <>
         <div className="dim bd-pad">Selection: {cover}.</div>
-        <div className="bd-flow">
-          {idle}
-          {memory}
-        </div>
+        {idle}
+        {memory}
       </>
     );
   const stall = (x: { metric: string; label: string; cycles: number }): StallRow => ({ name: x.metric, label: x.label, value: x.cycles, stats: null });
   // the zero rule: a reason whose cycles read 0 is not listed
   const rows = rc.stalls.filter((x) => !showsAsZero(x.cycles, unit)).map(stall);
   const issuing = rc.issuingCycles !== null && !showsAsZero(rc.issuingCycles, unit) ? stall({ metric: "Stalled on Selected", label: labelOf("Stalled on Selected", lanes), cycles: rc.issuingCycles }) : null;
+  const stallSum = rows.filter((r) => r.name !== NOT_SELECTED_METRIC).reduce((a, r) => a + r.value, 0);
+  const top = rows.find((r) => r.name !== NOT_SELECTED_METRIC);
+  const stallHint = top && stallSum > 0 ? `${top.label} ${Math.round((top.value / stallSum) * 100)}% of stall cycles` : "no stall cycles";
   return (
     <div className="bd-selection-body">
       <div className="bd-context" title={`${STALL_CYCLES_NOTE}\n\nAll work in the time span (overlapping passes and idle gaps included): Nsight's value of each metric over the whole span × the span's SM-cycles. Clock: ${rc.clockSource === "series" ? "Nsight's GPC Frequency over the span" : rc.clockSource === "median" ? "the trace's median clock" : "none"}.`}>
         {elapsedLine("selection", elapsed, scale)} <span className="dim">· {cover}</span>
       </div>
-      <div className="bd-flow">
-        {idle}
-        <Section title="Pipes" note={`busy ${smCycleUnit(scale)}`}>
-          <MathPipes issue={rc.issue} pipes={rc.pipes} elapsed={elapsed} unit={smCycleUnit(scale)} smThroughput={rc.smThroughputPct} />
-        </Section>
-        <Section title="Stall cycles" note={unit} breakable>
-          <StallList rows={rows} issuing={issuing} unit={unit} elapsed={elapsed} perFrame={false} colorOf={colorOf} />
-        </Section>
-        {memory}
-      </div>
+      {idle}
+      <Fold id="stalls" title="Stalls" hint={stallHint}>
+        <div className="bd-flow">
+          <Section title="Stall cycles" note={unit} breakable>
+            <StallList rows={rows} issuing={issuing} unit={unit} elapsed={elapsed} perFrame={false} colorOf={colorOf} />
+          </Section>
+        </div>
+      </Fold>
+      <Fold id="pipes" title="Pipes" hint={pipesHint(rc.issue, rc.smThroughputPct)}>
+        <div className="bd-flow">
+          <Section title="Issue and math pipes" note={`busy ${smCycleUnit(scale)}`} breakable>
+            <MathPipes issue={rc.issue} pipes={rc.pipes} elapsed={elapsed} unit={smCycleUnit(scale)} smThroughput={rc.smThroughputPct} />
+          </Section>
+        </div>
+      </Fold>
+      {memory}
     </div>
   );
 }
@@ -430,20 +482,17 @@ function Selection({ open, lanes }: { open: boolean; lanes: Lanes }) {
   const fresh = rc !== null && rcFor !== null && span !== null && rcFor[0] === span[0] && rcFor[1] === span[1];
   const sel = { timeRange, frameRange: range };
   const title = `Selection · ${selectionText(sel, trace.detail.frames.length)}${span && timeRange.wholeFrames ? ` · ${formatDuration(span[1] - span[0])}` : ""}`;
-  const idle = <IdleSection t0={span?.[0] ?? null} t1={span?.[1] ?? null} />;
-  const memory = (
-    <>
-      <MemorySection note="all work in the span" ma={mem} fresh={memFresh} status={memStatus} error={memError} />
-      <RangeAtomics span={span} />
-    </>
+  const idle = (
+    <div className="bd-flow">
+      <IdleSection t0={span?.[0] ?? null} t1={span?.[1] ?? null} />
+    </div>
   );
+  const memory = <MemoryFold note="All work in the span." ma={mem} fresh={memFresh} status={memStatus} error={memError} atomics={<RangeAtomics span={span} />} />;
   const memOnly = (note: React.ReactNode) => (
     <>
       {note}
-      <div className="bd-flow">
-        {idle}
-        {memory}
-      </div>
+      {idle}
+      {memory}
     </>
   );
   let content: React.ReactNode;
@@ -463,25 +512,23 @@ function Selection({ open, lanes }: { open: boolean; lanes: Lanes }) {
   );
 }
 
-/** Memory analysis blocks of a column flow: a head (title, verdict, calibration), then units / latency / patterns as
- *  their own blocks so they pack into the columns with the other sections. */
-function MemorySection({ note, ma, fresh, status, error }: { note: string; ma: MemoryAnalysis | null; fresh: boolean; status: string; error: string | null }) {
+/** The "Memory & atomics" fold: the memory analysis (verdict and calibration, units, latency per read, access
+ *  patterns) and the atomics analysis, together in one column flow. */
+function MemoryFold({ note, ma, fresh, status, error, atomics }: { note: string; ma: MemoryAnalysis | null; fresh: boolean; status: string; error: string | null; atomics: React.ReactNode }) {
+  const hint = ma && fresh ? ((ma.scope.pending ?? 0) > 0 ? "Nsight values loading…" : ma.verdict) : status === "loading" ? "loading…" : status === "error" ? "failed" : undefined;
   return (
-    <MemoryState
-      ma={ma}
-      fresh={fresh}
-      status={status}
-      error={error}
-      title={
-        <>
-          Memory <span className="dim bd-note">{note}</span>
-        </>
-      }
-    />
+    <Fold id="memory" title="Memory & atomics" hint={hint}>
+      <div className="dim bd-fold-note">{note}</div>
+      <div className="bd-flow">
+        <MemoryState ma={ma} fresh={fresh} status={status} error={error} title="Memory" />
+        {atomics}
+      </div>
+    </Fold>
   );
 }
 
-/** The selected pass's memory and atomics analyses over the frame range (need the metric series, not the analysis). */
+/** The selected pass's memory and atomics analyses over the selection's frames (need the metric series, not the
+ *  analysis). */
 function PassMemory({ passKey }: { passKey: number }) {
   const timeRange = useApp((s) => s.timeRange);
   const frameRange = useApp((s) => s.frameRange);
@@ -492,12 +539,8 @@ function PassMemory({ passKey }: { passKey: number }) {
   const sc = ma?.scope;
   const fr = scope?.frames ?? null;
   const fresh = !!sc && sc.kind === "pass" && sc.passKey === passKey && sc.frameStart === (fr?.[0] ?? null) && sc.frameEnd === (fr?.[1] ?? null);
-  return (
-    <>
-      <MemorySection note={`this pass over ${scope?.window ? "its instances overlapping the selection" : scope ? "the selected frames" : "all frames"}`} ma={ma} fresh={fresh} status={status} error={error} />
-      <PassAtomics passKey={passKey} />
-    </>
-  );
+  const note = `This pass over ${scope?.window ? "its whole instances overlapping the selection" : scope ? "the selected frames" : "all frames"}.`;
+  return <MemoryFold note={note} ma={ma} fresh={fresh} status={status} error={error} atomics={<PassAtomics passKey={passKey} />} />;
 }
 
 /** A "not analysed" reason and its "Analyse" button: the selected time range, else the visible range (the selected
@@ -531,9 +574,10 @@ function InstanceStalls({ st, types, label }: { st: ActionStalls; types: readonl
   );
 }
 
-/** The pass breakdown: verdict line, then one column flow (pipes, stalls, `memory`, divergence, occupancy) that packs
- *  the sections into as many columns as the width allows, then the per-shader stalls across the full width. */
-function Content({ b, lanes, memory }: { b: PassBreakdown; lanes: Lanes; memory?: React.ReactNode }) {
+/** The pass breakdown over every analysed frame: verdict line and scope, Occupancy and Divergence always shown (a
+ *  column flow), then the Stalls (cycles per reason, per shader, the selected instance), Pipes and `memory` folds,
+ *  collapsed by default. */
+function Content({ b, lanes, memory, slice }: { b: PassBreakdown; lanes: Lanes; memory?: React.ReactNode; slice: [number, number] | null }) {
   const by = useMemo(() => metricByName(b), [b]);
   const verdict = useMemo(() => verdictOf(b, lanes), [b, lanes]);
   const types = b.stallTypes;
@@ -563,6 +607,8 @@ function Content({ b, lanes, memory }: { b: PassBreakdown; lanes: Lanes; memory?
   const trace = useApp((s) => s.trace);
   const inst = actionStalls && actionId !== null && actionStalls.actionId === actionId && trace && trace.index.pass[actionId] === b.passKey ? actionStalls : null;
   const instFrame = inst && trace ? frameOf(trace.index, inst.actionId) : null;
+  const stallHint = verdict.topStall ? `${verdict.topStall.name} ${Math.round(verdict.topStall.pct)}% ${verdict.topStall.basis}` : "no stall data";
+  const pipeHint = hasPipeCycles ? pipesHint(b.issueCycles, smThroughput) : smThroughput !== null ? `SM Throughput ${smThroughputText(smThroughput)}` : "";
 
   return (
     <div className="bd-body">
@@ -570,50 +616,17 @@ function Content({ b, lanes, memory }: { b: PassBreakdown; lanes: Lanes; memory?
         <b>{verdict.title}</b>
         {verdict.parts.length ? <span>: {verdict.parts.join(" · ")}</span> : null}
       </div>
+      <div
+        className="bd-scope dim"
+        title={
+          slice
+            ? "The selection covers part of an instance of this pass: that part (as a share of the instance's duration) is taken from every analysed instance, with Nsight's values over it, so the medians and p5–p95 are across frames. Stalls by shader (profiler samples) cover the whole instances."
+            : "Every analysed instance of this pass, whatever frames are selected: medians and p5–p95 across frames. Drag inside an instance to break down a part of the pass."
+        }
+      >
+        {b.framesAnalysed} analysed frame{b.framesAnalysed === 1 ? "" : "s"} · {slice ? <b>{sliceText(slice)}</b> : "whole instances"} · median per frame, p5–p95
+      </div>
       <div className="bd-flow">
-        <Section title="Pipes" note={hasPipeCycles ? `busy ${smUnit} · median per frame` : "% of peak · median, p5–p95"}>
-          {hasPipeCycles ? (
-            <MathPipes issue={b.issueCycles} pipes={b.pipeCycles} elapsed={elapsed} unit={smUnit} smThroughput={smThroughput} />
-          ) : (
-            <>
-              {pipesPct.map((m) => (
-                <StatBar key={m.name} m={m} lanes={lanes} max={100} />
-              ))}
-              {smThroughput !== null ? (
-                <div className="bd-kv" title="SM Throughput: the busiest SM unit's % of its peak (a max over units, not a sum of pipes)">
-                  <span>SM Throughput</span>
-                  <span className="num">{smThroughputText(smThroughput)}</span>
-                </div>
-              ) : null}
-            </>
-          )}
-        </Section>
-        <Section title="Stall cycles" note={cycles ? `${cycleUnit} · median per frame, p5–p95` : "avg warps per SM"} breakable>
-          {cycles && elapsed !== null ? (
-            <div className="bd-context" title={STALL_CYCLES_NOTE}>
-              {elapsedLine("pass", elapsed, scale)} <span className="dim">· median per frame</span>
-            </div>
-          ) : (
-            <div className="bd-hint">{NO_CLOCK_NOTE}</div>
-          )}
-          {stallList.length || issuing || someFrames.length ? (
-            <StallList rows={stallList} issuing={issuing} someFrames={someFrames} unit={cycleUnit} elapsed={elapsed} perFrame colorOf={colorOf} />
-          ) : (
-            <div className="dim bd-pad">No PM stall values for this pass.</div>
-          )}
-        </Section>
-        {memory}
-        <Section title="Divergence" note="threads per warp, of 32">
-          {["Active Threads Per Warp", "Predicated-On Active Threads Per Warp"].map((n) => (
-            <StatBar key={n} m={g(n)} lanes={lanes} max={32} />
-          ))}
-          <StatBar m={g("Threads Launched Per Warp")} lanes={lanes} max={32} note={LAUNCH_PACKING_NOTE} />
-          {lowThreads !== null && lowThreads < 24 ? (
-            <div className="bd-hint">
-              Only {lowThreads.toFixed(1)} of 32 threads {predicated !== null && predicated === lowThreads && (active === null || predicated < active) ? "predicated on" : "active"} per executed instruction: divergent branches or partial warps.
-            </div>
-          ) : null}
-        </Section>
         <Section title="Occupancy" note={`warps per SM, of ${WARPS_PER_SM}`}>
           <div className="bd-bar" title="Resident warps by stage (medians) and unallocated warps">
             <span className="bd-bar-label">Warps</span>
@@ -634,24 +647,76 @@ function Content({ b, lanes, memory }: { b: PassBreakdown; lanes: Lanes; memory?
             <StatBar key={n} m={g(n)} lanes={lanes} />
           ))}
         </Section>
+        <Section title="Divergence" note="threads per warp, of 32">
+          {["Active Threads Per Warp", "Predicated-On Active Threads Per Warp"].map((n) => (
+            <StatBar key={n} m={g(n)} lanes={lanes} max={32} />
+          ))}
+          <StatBar m={g("Threads Launched Per Warp")} lanes={lanes} max={32} note={LAUNCH_PACKING_NOTE} />
+          {lowThreads !== null && lowThreads < 24 ? (
+            <div className="bd-hint">
+              Only {lowThreads.toFixed(1)} of 32 threads {predicated !== null && predicated === lowThreads && (active === null || predicated < active) ? "predicated on" : "active"} per executed instruction: divergent branches or partial warps.
+            </div>
+          ) : null}
+        </Section>
       </div>
-      <section className="bd-section bd-wide">
-        <h3 title={cycles ? `${EST_NOTE}. Summed over the ${b.actionsAnalysed} stall-analysed action${b.actionsAnalysed === 1 ? "" : "s"} (not per frame).` : undefined}>
-          Stalls by shader
-          <span className="dim bd-note">
-            share of profiler samples · {formatCount(b.samples)} samples · {b.actionsAnalysed} action{b.actionsAnalysed === 1 ? "" : "s"}
-            {cycles ? ` · ≈ cycles summed over ${b.actionsAnalysed === 1 ? "it" : "them"}` : ""}
-          </span>
-        </h3>
-        {b.stalls.length ? (
-          b.stalls.map((s) => <ShaderStallBar key={s.shaderIndex} s={s} types={types} mixed={b.mixed} unit={cycles ? cycleUnit : null} />)
-        ) : (
-          <div className="dim bd-pad">
-            No shader-profiler samples for this pass (no shader work, or stalls not analysed yet). <AnalyseButton />
-          </div>
-        )}
-        {inst ? <InstanceStalls st={inst} types={types} label={`Instance #${inst.actionId}${instFrame !== null ? ` (frame ${instFrame})` : ""}`} /> : null}
-      </section>
+      <Fold id="stalls" title="Stalls" hint={stallHint}>
+        <div className="bd-flow">
+          <Section title="Stall cycles" note={cycles ? `${cycleUnit} · median per frame, p5–p95` : "avg warps per SM"} breakable>
+            {cycles && elapsed !== null ? (
+              <div className="bd-context" title={STALL_CYCLES_NOTE}>
+                {elapsedLine(slice ? "slice" : "pass", elapsed, scale)} <span className="dim">· median per frame</span>
+              </div>
+            ) : (
+              <div className="bd-hint">{NO_CLOCK_NOTE}</div>
+            )}
+            {stallList.length || issuing || someFrames.length ? (
+              <StallList rows={stallList} issuing={issuing} someFrames={someFrames} unit={cycleUnit} elapsed={elapsed} perFrame colorOf={colorOf} />
+            ) : (
+              <div className="dim bd-pad">No PM stall values for this pass.</div>
+            )}
+          </Section>
+        </div>
+        <section className="bd-section bd-wide">
+          <h3 title={cycles ? `${EST_NOTE}. Summed over the ${b.actionsAnalysed} stall-analysed action${b.actionsAnalysed === 1 ? "" : "s"} (not per frame).` : undefined}>
+            Stalls by shader
+            <span className="dim bd-note">
+              share of profiler samples · {formatCount(b.samples)} samples · {b.actionsAnalysed} action{b.actionsAnalysed === 1 ? "" : "s"}
+              {cycles ? ` · ≈ cycles summed over ${b.actionsAnalysed === 1 ? "it" : "them"}` : ""}
+              {slice ? " · whole instances (samples carry no time)" : ""}
+            </span>
+          </h3>
+          {b.stalls.length ? (
+            b.stalls.map((s) => <ShaderStallBar key={s.shaderIndex} s={s} types={types} mixed={b.mixed} unit={cycles ? cycleUnit : null} />)
+          ) : (
+            <div className="dim bd-pad">
+              No shader-profiler samples for this pass (no shader work, or stalls not analysed yet). <AnalyseButton />
+            </div>
+          )}
+          {inst ? <InstanceStalls st={inst} types={types} label={`Instance #${inst.actionId}${instFrame !== null ? ` (frame ${instFrame})` : ""}`} /> : null}
+        </section>
+      </Fold>
+      <Fold id="pipes" title="Pipes" hint={pipeHint}>
+        <div className="bd-flow">
+          <Section title={hasPipeCycles ? "Issue and math pipes" : "Pipes"} note={hasPipeCycles ? `busy ${smUnit} · median per frame` : "% of peak · median, p5–p95"} breakable>
+            {hasPipeCycles ? (
+              <MathPipes issue={b.issueCycles} pipes={b.pipeCycles} elapsed={elapsed} unit={smUnit} smThroughput={smThroughput} />
+            ) : (
+              <>
+                {pipesPct.map((m) => (
+                  <StatBar key={m.name} m={m} lanes={lanes} max={100} />
+                ))}
+                {smThroughput !== null ? (
+                  <div className="bd-kv" title="SM Throughput: the busiest SM unit's % of its peak (a max over units, not a sum of pipes)">
+                    <span>SM Throughput</span>
+                    <span className="num">{smThroughputText(smThroughput)}</span>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </Section>
+        </div>
+      </Fold>
+      {memory}
     </div>
   );
 }
@@ -840,20 +905,30 @@ export function BreakdownPanel({ active }: { active: boolean }) {
   else if (b!.framesAnalysed === 0)
     body = (
       <AnalyseCta
-        reason={`This pass did not run inside the analysed window (${analysis.frames} frame${analysis.frames === 1 ? "" : "s"}${analysis.state === "partial" ? ", partial" : ""}) for ${selText}.`}
+        reason={`This pass did not run inside the analysed window (${analysis.frames} frame${analysis.frames === 1 ? "" : "s"}${analysis.state === "partial" ? ", partial" : ""}).`}
       />
     );
-  else body = <Content b={b!} lanes={lanes} memory={passKey !== null ? <PassMemory passKey={passKey} /> : null} />;
-  // the pass's memory analysis sits in the Content flow; without Content (not analysed, loading) it gets its own flow
-  const inContent = passKey !== null && analysis.state !== "none" && fresh && b!.framesAnalysed > 0;
+  else if ((b!.pending ?? 0) > 0)
+    body = (
+      <div className="bd-body">
+        <div
+          className="dim bd-pad pending"
+          title="A part of the pass is selected: each analysed instance counts over that part, with Nsight's value of each metric over it (one value per instance and metric, loaded on demand); no estimate is shown meanwhile."
+        >
+          {forQ?.slice ? sliceText(forQ.slice) : "Slice"}: … Nsight values loading ({formatCount(b!.pending!)} left over {formatCount(b!.clippedSpans?.length ?? 0)} instance
+          {(b!.clippedSpans?.length ?? 0) === 1 ? "" : "s"})
+        </div>
+      </div>
+    );
+  else body = <Content b={b!} lanes={lanes} slice={forQ?.slice ?? null} memory={passKey !== null ? <PassMemory passKey={passKey} /> : null} />;
+  // the pass's memory fold sits at the end of Content; without Content (not analysed, loading) it follows the message
+  const inContent = passKey !== null && analysis.state !== "none" && fresh && b!.framesAnalysed > 0 && !((b!.pending ?? 0) > 0);
   if (active && trace && passKey !== null && !inContent)
     body = (
       <>
         {body}
         <div className="bd-body">
-          <div className="bd-flow">
-            <PassMemory passKey={passKey} />
-          </div>
+          <PassMemory passKey={passKey} />
         </div>
       </>
     );
@@ -888,11 +963,6 @@ export function BreakdownPanel({ active }: { active: boolean }) {
         {partialSel ? (
           <span className="badge warn" title="Part of this range is only partly analysed (an analysis is running, or was cancelled / failed there): the figures cover what was read and may change.">
             partly analysed
-          </span>
-        ) : null}
-        {fresh && b!.framesAnalysed > 0 ? (
-          <span className="dim count" title="Frames of the range in which this pass ran inside the analysis window">
-            {b!.framesAnalysed} analysed frame{b!.framesAnalysed === 1 ? "" : "s"}
           </span>
         ) : null}
         <span className="spacer" />

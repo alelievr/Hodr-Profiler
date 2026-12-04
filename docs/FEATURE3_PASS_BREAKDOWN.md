@@ -140,7 +140,15 @@ metric is skipped and logged, never fatal: older architectures have fewer metric
 - `analyze_trace {traceId, frames?, t0Ns?, t1Ns?, frameStart?, frameEnd?}` → JobId (✱ explicit window, see
   "Analysis job"; a covering queued / running job's id instead of a duplicate).
 - ✱ `estimate_analysis {traceId, t0Ns, t1Ns, budgetMs?}` → `AnalysisEstimate`.
-- `get_pass_breakdown {traceId, passKey, frameStart?, frameEnd?, windowStartNs?, windowEndNs?}` → `PassBreakdown` (the window: only the pass instances overlapping a precise time selection, docs/CONTRACT.md):
+- `get_pass_breakdown {traceId, passKey, frameStart?, frameEnd?, windowStartNs?, windowEndNs?, sliceStart?, sliceEnd?}` → `PassBreakdown` (the window: only the pass instances overlapping a precise time selection, docs/CONTRACT.md):
+  - ✱ (2026-12-03, user: "display the stats of the selected range but over all the frames of the capture all the
+    time") The UI always asks for every frame: a frame selection no longer scopes it. A precise selection inside an
+    instance becomes a **slice** `[sliceStart, sliceEnd]` (fractions of the instance's duration, the instance it
+    overlaps most; `selRange.passSliceOf`); one holding an instance whole = whole instances. Each analysed instance
+    then counts over `[start + a·d, start + b·d)` with Nsight's value of every input over that span
+    (`metric_range_values`, asked for with `request_exact_values` ranges; `clippedSpans`, `pending`, `pendingLanes`),
+    so the slice gets medians and p5–p95 across frames. `stalls` (profiler samples, no timestamps) still cover the
+    whole instances.
   - `metrics: [{key, group, name, unit, stats}]`: stats across frames in range, same `Stats` as pass
     stats. ✱ Stall metrics with a clock: per-frame stall cycles, `unit` = `stallScale.cycleUnit`.
   - `stalls: [{shaderIndex, shaderName, stage, samples, reasons: [{typeIndex, samples, pct, estCycles}]}]`:

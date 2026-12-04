@@ -45,7 +45,7 @@ impl Req {
     fn run(&self, b: &Backend, id: TraceId, t0: f64, t1: f64) -> usize {
         let r = match self {
             Req::Lanes(c) => b.category_lanes(id, c, t0, t1, 2_000, EnvelopeSource::Action).map(|v| v.len()),
-            Req::Breakdown(p) => b.pass_breakdown(id, *p, None, None, None).map(|v| v.metrics.len()),
+            Req::Breakdown(p) => b.pass_breakdown(id, *p, None, None, None, None).map(|v| v.metrics.len()),
             Req::Stats => b.pass_stats(id, None, None, None, &[]).map(|v| v.len()),
         };
         r.unwrap_or_else(|e| panic!("{}: {e}", self.name()))
