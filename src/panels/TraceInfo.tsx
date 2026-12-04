@@ -129,7 +129,7 @@ function SamplesRow() {
   const full = load?.state === "running" || load?.state === "queued";
   const text = total ? (done >= total ? "all samples loaded" : `${done} of ${total} metrics with all samples`) : "–";
   return (
-    <Row k="Metric samples" tip="Views draw from Nsight's average over each bucket until zoomed in to under 2,000 samples; the full load stores every sample (≈ 12 min for 100 frames of a ray-tracing trace with 4 workers).">
+    <Row k="Metric samples" tip="Views draw from Nsight's average over each bucket until zoomed in to under 2,000 samples; the full load stores every sample on the app's single ngfx-mcp worker (one Nsight process at a time; ≈ 12 min for 100 frames of a ray-tracing trace were measured with 4 workers).">
       <span className={total && done >= total ? "ti-good" : "dim"}>{text}</span>
       {full ? (
         <span className="ti-job">

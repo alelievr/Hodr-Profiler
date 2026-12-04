@@ -1,5 +1,6 @@
-//! The metric load lane (roadmap item 4) through the `Backend`: a load runs beside the FIFO job runner, can be
-//! cancelled and resumed, joins on-demand windows, and a second full load waits for the first.
+//! The metric load lane (roadmap item 4) through the `Backend`: one ngfx-mcp process at a time (a job stops the
+//! running load, which resumes after it; loads run one at a time, the view's trace first), a load can be cancelled
+//! and resumed, joins on-demand windows, and a second full load waits for the first.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -18,12 +19,19 @@ const N: u64 = 30_000;
 const DT: f64 = 100.0;
 
 /// A tiny ngfx-mcp: two metrics (VRAM % of peak with a Bytes sub-metric, the VRAM clock) on an N-sample grid.
-/// Each samples call sleeps `delay_ms`; imports are refused.
+/// Each samples call sleeps `delay_ms`; imports are refused. Counts the instances alive (one ngfx-mcp at a time).
 struct Synth {
     delay_ms: u64,
     calls: Arc<AtomicUsize>,
     samples: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
+    alive: Arc<AtomicUsize>,
+}
+
+impl Drop for Synth {
+    fn drop(&mut self) {
+        self.alive.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl McpCall for Synth {
@@ -93,20 +101,40 @@ struct Counters {
     calls: Arc<AtomicUsize>,
     samples: Arc<AtomicUsize>,
     delay_ms: Arc<AtomicUsize>,
+    /// Synth instances alive now, and the most ever alive at once (must stay 1: one ngfx-mcp at a time).
+    alive: Arc<AtomicUsize>,
+    max_alive: Arc<AtomicUsize>,
 }
 
 fn synth_factory() -> (McpFactory, Counters) {
-    let c = Counters { calls: Arc::default(), samples: Arc::default(), delay_ms: Arc::new(AtomicUsize::new(0)) };
+    let c = Counters { calls: Arc::default(), samples: Arc::default(), delay_ms: Arc::new(AtomicUsize::new(0)), alive: Arc::default(), max_alive: Arc::default() };
     let (calls, samples, delay) = (Arc::clone(&c.calls), Arc::clone(&c.samples), Arc::clone(&c.delay_ms));
+    let (alive, max_alive) = (Arc::clone(&c.alive), Arc::clone(&c.max_alive));
     let f: McpFactory = Arc::new(move |_exe, cancel| {
+        let n = alive.fetch_add(1, Ordering::SeqCst) + 1;
+        max_alive.fetch_max(n, Ordering::SeqCst);
         Ok(Box::new(Synth {
             delay_ms: delay.load(Ordering::SeqCst) as u64,
             calls: Arc::clone(&calls),
             samples: Arc::clone(&samples),
             cancel,
+            alive: Arc::clone(&alive),
         }) as Box<dyn JobMcp>)
     });
     (f, c)
+}
+
+/// Poll the trace's load state until it is `want` (within `timeout`).
+fn wait_state(b: &Backend, id: i64, want: &str, timeout: Duration) {
+    let t = Instant::now();
+    loop {
+        let st = b.metric_load_status(id).unwrap();
+        if st.state == want {
+            return;
+        }
+        assert!(t.elapsed() < timeout, "trace {id}: load state {} after {timeout:?}, wanted {want}", st.state);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn meta(name: &str) -> TraceMeta {
@@ -185,18 +213,21 @@ fn wait_done(rx: &Receiver<JobEvent>, job: u64, timeout: Duration) -> (JobDone, 
 }
 
 #[test]
-fn load_runs_beside_the_job_runner_cancels_and_resumes() {
+fn load_stops_for_a_job_then_resumes_cancels_and_resumes() {
     let (factory, c) = synth_factory();
     c.delay_ms.store(150, Ordering::SeqCst);
     let (b, rx, ids) = backend(factory, &["synth_a"]);
     let id = ids[0];
     let job = b.load_all_metrics(id).unwrap();
     assert_eq!(b.load_all_metrics(id).unwrap(), job, "a second request joins the running load");
-    // the FIFO runner still runs jobs meanwhile (an import that fails at once)
+    wait_state(&b, id, "running", Duration::from_secs(5));
+    // the FIFO runner does not wait for the load (an import that fails at once): the load stops for it (one
+    // ngfx-mcp at a time) and resumes under the same job id
     let imp = b.enqueue(JobSpec::Import { path: "C:/t/other.ngfx-gputrace".into(), options: ImportOptions::default() });
     let t = Instant::now();
     let (di, _) = wait_done(&rx, imp, Duration::from_secs(10));
     assert!(di.error.is_some() && t.elapsed() < Duration::from_secs(3), "{di:?}");
+    wait_state(&b, id, "running", Duration::from_secs(5));
     // a window request goes to the running load
     assert_eq!(b.request_metric_window(id, vec![7], 0.0, 1e5).unwrap(), job);
     let st = b.metric_load_status(id).unwrap();
@@ -238,10 +269,11 @@ fn load_runs_beside_the_job_runner_cancels_and_resumes() {
     let mean = f32::from_le_bytes(buf[h + 4..h + 8].try_into().unwrap());
     assert!(mean.is_finite() && mean > 0.0, "{mean}");
     b.shutdown(Duration::from_secs(5));
+    assert_eq!(c.max_alive.load(Ordering::SeqCst), 1, "one ngfx-mcp at a time");
 }
 
 #[test]
-fn second_full_load_waits_and_window_loads_end_when_idle() {
+fn second_full_load_waits_and_a_window_load_comes_first() {
     let (factory, c) = synth_factory();
     c.delay_ms.store(20, Ordering::SeqCst);
     let (b, rx, ids) = backend(factory, &["synth_a", "synth_b", "synth_c"]);
@@ -257,14 +289,12 @@ fn second_full_load_waits_and_window_loads_end_when_idle() {
     }
     assert!(saw_queued);
     assert_eq!(b.metric_load_status(ids[1]).unwrap().state, "queued");
-    // a window load of a third trace runs at once, beside the full load
+    wait_state(&b, ids[0], "running", Duration::from_secs(5));
+    // a window load of a third trace (the view the user looks at) stops the full load, which waits
     let jc = b.request_metric_window(ids[2], vec![7], 0.0, 5_000.0).unwrap();
-    assert_eq!(b.metric_load_status(ids[2]).unwrap().state, "window");
-    let (da, _) = wait_done(&rx, ja, Duration::from_secs(60));
-    assert_eq!(da.error, None);
-    let (db, _) = wait_done(&rx, jb, Duration::from_secs(60));
-    assert_eq!(db.error, None);
-    assert_eq!(b.metric_load_status(ids[1]).unwrap().state, "done");
+    assert_eq!(b.metric_load_status(ids[2]).unwrap().state, "window", "an on-demand load, waiting or running");
+    wait_state(&b, ids[0], "queued", Duration::from_secs(5)); // the full load stopped for the view
+    assert_eq!(b.metric_load_status(ids[0]).unwrap().job_id, Some(ja), "the same job");
     // the window load stored only its window, of VRAM and of the clock its cycle-derived sub-metrics need (the
     // synthetic trace's two series), and ends after its idle time; cancel it rather than wait 90 s
     let t = Instant::now();
@@ -278,7 +308,65 @@ fn second_full_load_waits_and_window_loads_end_when_idle() {
     let (dc, _) = wait_done(&rx, jc, Duration::from_secs(10));
     assert!(dc.cancelled);
     assert_eq!(b.metric_load_status(ids[2]).unwrap().state, "none", "a window load leaves no load to resume");
+    // the full loads go on, a then b
+    let (da, _) = wait_done(&rx, ja, Duration::from_secs(60));
+    assert_eq!(da.error, None);
+    assert_eq!(b.metric_load_status(ids[0]).unwrap().state, "done");
+    let (db, _) = wait_done(&rx, jb, Duration::from_secs(60));
+    assert_eq!(db.error, None);
+    assert_eq!(b.metric_load_status(ids[1]).unwrap().state, "done");
     b.shutdown(Duration::from_secs(5));
+    assert_eq!(c.max_alive.load(Ordering::SeqCst), 1, "one ngfx-mcp at a time");
+}
+
+/// One ngfx-mcp process at a time: a job takes it (the running load stops, says it waits for the job, and resumes
+/// under the same job id once the job is done), a view's request stops a full load, and never are two alive.
+#[test]
+fn one_ngfx_mcp_at_a_time() {
+    let (factory, c) = synth_factory();
+    c.delay_ms.store(20, Ordering::SeqCst);
+    let (b, rx, ids) = backend(factory, &["synth_a", "synth_b"]);
+    let ja = b.load_all_metrics(ids[0]).unwrap();
+    wait_state(&b, ids[0], "running", Duration::from_secs(5));
+    let t = Instant::now();
+    while c.alive.load(Ordering::SeqCst) == 0 {
+        assert!(t.elapsed() < Duration::from_secs(5), "the load opened no connection");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // an import (refused by the synthetic ngfx-mcp once it has the process)
+    let imp = b.enqueue(JobSpec::Import { path: "C:/t/other.ngfx-gputrace".into(), options: ImportOptions::default() });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut load_waited = false;
+    let mut import_done = None;
+    while import_done.is_none() {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(JobEvent::Progress(p)) if p.job_id == ja && p.phase == "queued" => {
+                assert_eq!(p.message, "Waiting for the running job");
+                load_waited = true;
+            }
+            Ok(JobEvent::Done(d)) if d.job_id == imp => import_done = Some(d),
+            Ok(_) => {}
+            Err(e) => panic!("import never finished: {e}"),
+        }
+    }
+    assert!(import_done.unwrap().error.is_some(), "the synthetic ngfx-mcp refuses imports");
+    assert!(load_waited, "the load said it waited for the job");
+    // the load resumed under the same id
+    wait_state(&b, ids[0], "running", Duration::from_secs(5));
+    assert_eq!(b.metric_load_status(ids[0]).unwrap().job_id, Some(ja));
+    // a view of b stops the full load of a
+    let jb = b.request_metric_buckets(ids[1], vec![model::LaneSpec { metric_index: 7, sub_index: 0, scale: model::LaneScale::None }], 0.0, N as f64 * DT, 100).unwrap();
+    assert_ne!(jb, 0);
+    assert_eq!(b.metric_load_status(ids[1]).unwrap().state, "window");
+    wait_state(&b, ids[0], "queued", Duration::from_secs(5)); // the full load stopped for the view
+    b.cancel_job(jb);
+    let (db, _) = wait_done(&rx, jb, Duration::from_secs(10));
+    assert!(db.cancelled);
+    let (da, _) = wait_done(&rx, ja, Duration::from_secs(60));
+    assert_eq!((da.error, da.cancelled), (None, false));
+    b.shutdown(Duration::from_secs(5));
+    assert_eq!(c.alive.load(Ordering::SeqCst), 0);
+    assert_eq!(c.max_alive.load(Ordering::SeqCst), 1, "two ngfx-mcp processes were alive at once");
 }
 
 /// A view on a trace never loaded: its buckets come first (no sample fetched), the lanes are drawn from bucket means
@@ -335,6 +423,7 @@ fn view_buckets_first_then_zoomed_samples_replace_them() {
     assert!(d.cancelled);
     assert_eq!(b.metric_load_status(id).unwrap().state, "none", "an on-demand load leaves no load to resume");
     b.shutdown(Duration::from_secs(5));
+    assert_eq!(c.max_alive.load(Ordering::SeqCst), 1, "one ngfx-mcp at a time");
 }
 
 /// "Load all samples" is explicit and resumable: cut by the app's exit, it resumes at the next start and fetches only

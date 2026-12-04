@@ -9,6 +9,7 @@ pub mod backend;
 pub mod commands;
 pub mod db;
 pub mod idle_atomics;
+pub mod joblog;
 pub mod jobs;
 pub mod logger;
 pub mod mcp;

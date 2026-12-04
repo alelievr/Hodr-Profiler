@@ -14,6 +14,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::Value;
 
 use crate::db::{Source, ToolError, ToolResult};
+use crate::control::AppControlHandle;
 use crate::exact::ExactFetch;
 use crate::guide;
 use crate::insight::InsightSink;
@@ -37,6 +38,8 @@ struct Shared {
     include_dirs: Option<IncludeDirsFn>,
     /// Nsight's exact values fetched through the app (docs/ALL_METRICS.md "Nsight-exact values").
     exact: Option<ExactFetch>,
+    /// Captures, imports, analyses and jobs of the running app (docs/AGENT.md "Capture and job tools").
+    control: Option<AppControlHandle>,
 }
 
 /// One MCP server over a store. Cheap to clone (the HTTP transport makes one per session).
@@ -48,12 +51,12 @@ pub struct ProfileServer {
 impl ProfileServer {
     /// A read-only server: `report_insight` validates but does not store.
     pub fn new(source: Source, selection: SelectionHandle) -> Self {
-        Self { shared: Arc::new(Shared { source, selection, insights: None, repo: None, include_dirs: None, exact: None }) }
+        Self { shared: Arc::new(Shared { source, selection, insights: None, repo: None, include_dirs: None, exact: None, control: None }) }
     }
 
     /// A server whose `report_insight` stores accepted insights through `sink` (the app).
     pub fn with_insight_sink(source: Source, selection: SelectionHandle, sink: InsightSink) -> Self {
-        Self { shared: Arc::new(Shared { source, selection, insights: Some(sink), repo: None, include_dirs: None, exact: None }) }
+        Self { shared: Arc::new(Shared { source, selection, insights: Some(sink), repo: None, include_dirs: None, exact: None, control: None }) }
     }
 
     /// The source repo, asked on every call (the app passes its `sourceRepo` setting; the stdio
@@ -69,6 +72,7 @@ impl ProfileServer {
                 repo: Some(Arc::new(repo)),
                 include_dirs: s.include_dirs.clone(),
                 exact: s.exact.clone(),
+                control: s.control.clone(),
             }),
         }
     }
@@ -84,6 +88,23 @@ impl ProfileServer {
                 repo: s.repo.clone(),
                 include_dirs: s.include_dirs.clone(),
                 exact: Some(fetch),
+                control: s.control.clone(),
+            }),
+        }
+    }
+
+    /// Let the capture and job tools drive the running app (collect, import, analyse, load metrics, jobs).
+    pub fn with_app_control(self, control: AppControlHandle) -> Self {
+        let s = &self.shared;
+        Self {
+            shared: Arc::new(Shared {
+                source: s.source.clone(),
+                selection: s.selection.clone(),
+                insights: s.insights.clone(),
+                repo: s.repo.clone(),
+                include_dirs: s.include_dirs.clone(),
+                exact: s.exact.clone(),
+                control: Some(control),
             }),
         }
     }
@@ -100,6 +121,7 @@ impl ProfileServer {
                 repo: s.repo.clone(),
                 include_dirs: Some(Arc::new(dirs)),
                 exact: s.exact.clone(),
+                control: s.control.clone(),
             }),
         }
     }
@@ -136,6 +158,7 @@ impl ProfileServer {
             source_repo: repo.as_deref(),
             include_dirs: &include_dirs,
             exact: self.shared.exact.as_ref(),
+            control: self.shared.control.as_deref(),
         };
         tools::call(&ctx, name, args)
     }
@@ -143,7 +166,16 @@ impl ProfileServer {
 
 fn result_of(r: ToolResult<Value>) -> CallToolResult {
     match r {
-        Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+        Ok(mut v) => {
+            let image = v.as_object_mut().and_then(|m| m.remove(crate::control::IMAGE_KEY));
+            let mut blocks = vec![ContentBlock::text(v.to_string())];
+            if let Some(img) = image {
+                if let (Some(data), Some(mime)) = (img["data"].as_str(), img["mime_type"].as_str()) {
+                    blocks.push(ContentBlock::image(data, mime));
+                }
+            }
+            CallToolResult::success(blocks)
+        }
         Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_json().to_string())]),
     }
 }
@@ -154,7 +186,7 @@ impl ServerHandler for ProfileServer {
             .with_server_info(
                 Implementation::new(SERVER_NAME, env!("CARGO_PKG_VERSION"))
                     .with_title("Hodr Profiler")
-                    .with_description("Read-only analysis tools over imported NVIDIA GPU traces"),
+                    .with_description("Analysis tools over imported NVIDIA GPU traces, plus captures, imports and analyses through the app"),
             )
             .with_instructions(guide::INSTRUCTIONS)
     }

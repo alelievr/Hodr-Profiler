@@ -372,9 +372,12 @@ Details and numbers: docs/ALL_METRICS.md "Bucket aggregates".
   selection's Nsight values, coarse buckets of the view (level − 3), the visible rows' Nsight values, its fine
   buckets, the analysis window, checks, the rest of the requested Nsight values, focus, rest, then the other views'
   buckets (coarse, fine) when idle, retries. A new view's bucket request drops the previous view's queued buckets.
-- **Workers.** On-demand loads take `choose_workers(4 − ngfx-mcp processes alive, free RAM)`: every ngfx-mcp process
-  of the app shares one count (`metric_loader::LIVE_PROCESSES`), and extra workers (a load's after its first, the
-  analysis's stall workers) start only below `model::MAX_NGFX_PROCESSES` (6); a refused one is reported gone. Per-shader metrics are mapped by shader
+- **One ngfx-mcp process at a time** (`model::MAX_NGFX_PROCESSES` = 1, 2026-12-04: Nsight processes in parallel
+  destabilise the driver; captures lost their NVIDIA markers). Every process is counted in the backend
+  (`MetricLoader::live`) and `Backend::open_mcp` refuses a connection while one is alive. A job or a screenshot read
+  takes ngfx-mcp exclusively (`Backend::acquire_nsight`): the running load stops and resumes after it under the
+  same job id. Loads run one at a time with one worker (the view's trace first, then full loads FIFO); the
+  analysis samples stalls on its own connection. Per-shader metrics are mapped by shader
   identity (entry point + hash) from each worker's session to the store's reference indices.
 - **Pass stats** are Nsight's values (next section).
 - **Budgets measured**: `get_metric_lanes` from buckets, a whole view's lanes over trace 4 at 1,200 buckets:
@@ -419,10 +422,11 @@ Details, the layout decision and real numbers are in docs/ALL_METRICS.md.
   without a PM grid.
 - **One sub-metric per counter**: the others derive as `base × factor × cycles^q × dur_ns^p`, checked against
   fetched samples (median relative error < 2e-3). Ratios keep 0/0 = NULL.
-- **Load lane** (`src-tauri/src/metric_loader.rs`): beside the job queue, never blocking it, reported as job kind
-  `metrics` (its job-done does not reopen the trace).
-  - Full loads run one at a time, with `model::choose_workers(4, free RAM)` ngfx-mcp workers (8 GiB headroom,
-    5 GiB per worker).
+- **Load lane** (`src-tauri/src/metric_loader.rs`): beside the job queue, never blocking it (a job stops the
+  running load, which resumes after: one ngfx-mcp at a time), reported as job kind `metrics` (its job-done does
+  not reopen the trace).
+  - Loads run one at a time with one ngfx-mcp worker (`model::DEFAULT_LOAD_WORKERS` = 1); the library's
+    `choose_workers` RAM rule (8 GiB headroom, 5 GiB per worker) still bounds explicit worker counts.
   - RAM floor while a load runs (`model::adjust_workers`, polled every 2 s): one worker retires when the
     available RAM (free + standby) falls under 6 GiB (at least one stays), and comes back at ≥ 13 GiB, 60 s after
     the last retirement; changes ≥ 15 s apart. `LoadReport` counts `workers_retired` / `workers_readded` and the

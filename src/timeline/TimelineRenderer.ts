@@ -50,7 +50,7 @@ import {
 import { Overlay } from "./overlay.ts";
 import { activeMetricRows, annotationRow, buildAnnotationScene, metricTargetOf, rowsShowingMetric, type AnnotationScene } from "./annotations.ts";
 import { activityRow, type ActivityScene } from "./activity.ts";
-import { actionAt, categorySeriesAt, dragModeOf, hitAt, targetSpan, type HoverTarget } from "./hit.ts";
+import { actionAt, categorySeriesAt, dragModeOf, hitAt, selectionEdgeAt, targetSpan, type HoverTarget } from "./hit.ts";
 import { approach, clampView, fitAll, fitRange, panBy, sameView, zoomAround, type View } from "./view.ts";
 
 export type TimelineCallbacks = Pick<
@@ -92,6 +92,8 @@ export interface RendererOptions {
 const VIEW_EMIT_MS = 100;
 const DRAG_THRESHOLD_PX = 3;
 const HIT_TOLERANCE_PX = 3;
+/** A plain drag starting this close (CSS px) to an edge of the selected time range resizes it from that edge. */
+const SEL_EDGE_PX = 4;
 /** A double-click this soon after a drag ended is ignored (two quick drags must not fit-all / select an item). */
 const DBLCLICK_AFTER_DRAG_MS = 500;
 
@@ -685,6 +687,16 @@ export class TimelineRenderer {
     return v.start + ((x - p.x) / p.w) * (v.end - v.start);
   }
 
+  /** Edge of the selected time range under x (0 = start, 1 = end, -1 = none), grabbed to resize it. */
+  private selectionEdge(x: number): 0 | 1 | -1 {
+    const r = this.timeRange;
+    if (!r || !this.model) return -1;
+    const p = this.plot();
+    const v = this.view;
+    const k = p.w / Math.max(1e-9, v.end - v.start);
+    return selectionEdgeAt(x, p.x + (r[0] - v.start) * k, p.x + (r[1] - v.start) * k, SEL_EDGE_PX);
+  }
+
   private goTo(v: View, animate: boolean): void {
     const c = this.clamp(v);
     if (animate) this.target = c;
@@ -923,14 +935,17 @@ export class TimelineRenderer {
     // alt-drag: no text selection / drag-and-drop / OS gesture from the webview
     if (e.altKey || e.shiftKey) e.preventDefault();
     const { x, y } = this.local(e);
+    const mode = dragModeOf(e, x);
+    // a plain drag from an edge of the selected range resizes it: the other edge stays put
+    const edge = mode === "select" ? this.selectionEdge(x) : -1;
     this.drag = {
-      mode: dragModeOf(e, x),
+      mode,
       x0: x,
       y0: y,
       view0: { ...this.view },
       scroll0: this.scrollY,
       moved: false,
-      t0: this.timeAt(Math.max(x, HEADER_W)),
+      t0: edge >= 0 && this.timeRange ? this.timeRange[1 - edge] : this.timeAt(Math.max(x, HEADER_W)),
       pointerId: e.pointerId,
     };
     this.target = null;
@@ -962,6 +977,12 @@ export class TimelineRenderer {
           return;
         }
         this.invalidate(false);
+      }
+      // an edge of the selected range: drag to resize it
+      if (this.selectionEdge(pos.x) >= 0) {
+        this.setHover(null);
+        this.input.style.cursor = "col-resize";
+        return;
       }
       const h = this.hit(pos.x, pos.y);
       this.setHover(h);

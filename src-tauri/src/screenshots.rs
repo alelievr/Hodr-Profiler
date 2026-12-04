@@ -23,8 +23,9 @@ fn reading() -> &'static Mutex<HashSet<TraceId>> {
 
 impl Backend {
     /// The trace's screenshots; read from its file (and stored) when the import predates them. Blocks for the MCP
-    /// session (seconds) on that first read.
-    pub fn ensure_trace_screenshots(&self, id: TraceId) -> Result<TraceScreenshots, String> {
+    /// session (seconds) on that first read, after the running job if any (one ngfx-mcp at a time: the read takes
+    /// it like a job, and the running metric load stops for it).
+    pub fn ensure_trace_screenshots(self: &Arc<Self>, id: TraceId) -> Result<TraceScreenshots, String> {
         let db = self.db.get()?;
         let (meta, count) = db.read(|s| Ok((s.trace_meta(id)?, s.trace_screenshot_count(id)?)))?;
         if let Some(count) = count {
@@ -40,10 +41,12 @@ impl Backend {
         let r = (|| -> Result<TraceScreenshots, String> {
             let exe = self.settings().ngfx_exe_path();
             let cancel = Arc::new(AtomicBool::new(false));
+            let nsight = self.acquire_nsight(&cancel, &format!("screenshot read of trace {id}"))?;
             let mut mcp: Box<dyn crate::jobs::JobMcp> = Box::new(self.open_mcp(exe.as_deref(), Arc::clone(&cancel)).map_err(|e| describe_mcp_error(&e))?);
             mcp.set_timeout_ms(READ_TIMEOUT_MS);
             let read = ingest::screenshots::read_trace_screenshots(&mut *mcp, &meta.path, &cancel).map_err(|e| describe_ingest_error(&e))?;
             drop(mcp);
+            drop(nsight);
             db.write(|s| s.set_trace_screenshots(id, read.count, read.collect_setting.as_deref(), &read.shots))?;
             log::info!("trace {id}: read {} of {} screenshot(s) from {}", read.shots.len(), read.count, meta.path);
             Ok(TraceScreenshots { count: Some(read.count), screenshots: db.read(|s| s.trace_screenshots(id))?, file_missing: false, error: None })

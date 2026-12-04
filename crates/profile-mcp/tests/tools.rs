@@ -16,7 +16,7 @@ fn err(s: &profile_mcp::ProfileServer, name: &str, args: Value) -> profile_mcp::
 #[test]
 fn schemas_are_strict_objects() {
     let tools = profile_mcp::tool_list();
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 37);
     for t in &tools {
         let s = &t.input_schema;
         assert_eq!(s.get("type"), Some(&json!("object")), "{}", t.name);

@@ -369,7 +369,7 @@ function Harness() {
       </div>
       <pre ref={benchRef} style={{ ...hud, top: "auto", bottom: 8, right: 8, maxWidth: "70vw", whiteSpace: "pre-wrap" }} />
       <div style={{ ...hud, top: "auto", bottom: 8, left: 8, right: "auto", opacity: 0.7 }}>
-        wheel zoom · drag select range · shift/alt-drag pan · ctrl+wheel scroll · WASD/arrows · dblclick item: its range, empty: fit · F fit selection · Esc
+        wheel zoom · drag select range (drag its edges to resize) · shift/alt-drag pan · ctrl+wheel scroll · WASD/arrows · dblclick item: its range, empty: fit · F fit selection · Esc
         {timeRange ? ` · ${(timeRange.startNs / 1e6).toFixed(4)}–${(timeRange.endNs / 1e6).toFixed(4)} ms` : ""}
         {selection.actionId !== null ? ` · action ${selection.actionId}` : ""}
         {highlightRangeId !== null ? ` · range ${highlightRangeId}` : ""}

@@ -33,6 +33,8 @@ pub struct Backend {
     pub(crate) jobs: JobQueue,
     /// The all-metrics load lane (`metric_loader`).
     pub(crate) loader: crate::metric_loader::MetricLoader,
+    /// Every job's latest state, for the MCP job tools (fed by `emit`).
+    pub(crate) job_log: Arc<crate::joblog::JobLog>,
     /// Called (on the job thread) after an analyze job finished without error (agent auto-triage).
     on_analyzed: Mutex<Option<Arc<dyn Fn(TraceId) + Send + Sync>>>,
 }
@@ -41,6 +43,13 @@ impl Backend {
     /// `db`: an opened slot, or [`DbSlot::opening`] to be filled later with [`Backend::open_store`].
     /// `settings_file`: where `set_settings` persists (`None` = memory only).
     pub fn new(db: DbSlot, settings: Settings, settings_file: Option<PathBuf>, mcp_factory: McpFactory, emit: Emitter) -> Arc<Self> {
+        // every job event also updates the job log the MCP job tools read
+        let job_log = Arc::new(crate::joblog::JobLog::default());
+        let log = Arc::clone(&job_log);
+        let emit: Emitter = Arc::new(move |ev| {
+            log.record(&ev);
+            emit(ev)
+        });
         Arc::new(Self {
             db,
             settings: Mutex::new(settings),
@@ -49,6 +58,7 @@ impl Backend {
             mcp_factory,
             emit,
             jobs: JobQueue::default(),
+            job_log,
             loader: Default::default(),
             on_analyzed: Mutex::new(None),
         })

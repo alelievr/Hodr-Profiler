@@ -109,15 +109,19 @@ store of every fetched base series, whoever fetched it:
 
 `ingest::metrics_load::load_metrics(factory, store, trace, opts, control, progress)`:
 
-- **Workers.** N parallel ngfx-mcp processes, each with the trace open, take tasks from one priority queue.
-  - N = `model::choose_workers(4, free RAM)`: 4 by default, fewer when the free physical RAM
-    (`GlobalMemoryStatusEx`) cannot hold ≈ 5 GiB per worker above an 8 GiB headroom, at least 1.
+- **Workers.** N ngfx-mcp processes, each with the trace open, take tasks from one priority queue. **In the app
+  N = 1** (2026-12-04): Nsight processes running in parallel destabilise the driver (captures taken while an
+  import and a load ran lost their NVIDIA markers), so `model::DEFAULT_LOAD_WORKERS` = `model::MAX_NGFX_PROCESSES`
+  = 1 and the app never has two `ngfx-mcp.exe` alive (next section). The library keeps the multi-worker machinery
+  (`LoadOptions::workers`, the examples' `--workers`):
+  - `model::choose_workers(N, free RAM)`: fewer when the free physical RAM (`GlobalMemoryStatusEx`) cannot hold
+    ≈ 5 GiB per worker above an 8 GiB headroom, at least 1.
   - **RAM floor while running** (`model::adjust_workers`, docs/MEMORY_ANALYSIS.md "Metric load: RAM floor"): the
     load polls the available RAM (free + standby) every 2 s. Under 6 GiB a worker retires after its current page
     (its ngfx-mcp exits, ≈ 4.3–4.7 GB freed; at least one stays). At ≥ 13 GiB, 60 s after the last retirement, a
     retired worker comes back. Changes are ≥ 15 s apart. The full load of trace 4 had dipped to 1.6 GB free.
   - Measured on 16 full series of trace 4: 1 worker → 164 s, 2 → 104 s, 4 → 56 s, 8 → 138 s (8 thrash: each
-    ngfx-mcp with the trace open holds ≈ 4.3–4.7 GB).
+    ngfx-mcp with the trace open holds ≈ 4.3–4.7 GB). The 4-worker speed is given up for stability.
 - **Order** (`Priority`):
   1. Urgent: on-demand windows (zoomed-in samples)
   2. ExactCheck: the per-trace spot check of the 17 locally computed stall metrics ("Nsight-exact values")
@@ -142,18 +146,21 @@ store of every fetched base series, whoever fetched it:
   - samples stored out of samples planned;
   - "N/363 metrics · k of N workers".
 
-The load lane (`src-tauri/src/metric_loader.rs`) runs beside the job queue and never blocks other jobs:
-- Full loads run one at a time, FIFO.
-- **On-demand loads** serve the views of a trace that has no full load running (buckets, zoomed-in windows,
-  pass values, pinned series).
-  - They use `choose_workers(4 − ngfx-mcp processes alive, free RAM)` workers (every process counts: jobs, the
-    analysis's stall workers, other loads).
+The load lane (`src-tauri/src/metric_loader.rs`) runs beside the job queue and never makes a job wait. **One
+ngfx-mcp process at a time** in the app: jobs, screenshot reads and loads take turns on it.
+- A job (import, collect, analyze) or a screenshot read takes ngfx-mcp exclusively (`Backend::acquire_nsight`):
+  the running load is stopped (its job says "Waiting for the running job") and starts again, under the same job
+  id with its unanswered requests, once the job is done. No load starts while a job runs or waits.
+- Loads run one at a time, one worker each: the trace a view asked for most recently first, then the full loads
+  FIFO. A view's request for another trace stops a running full load, or an on-demand load whose view asked
+  nothing for 5 s (`VIEW_SWITCH`); the stopped load waits and resumes after.
+- **On-demand loads** serve the views of a trace (buckets, zoomed-in windows, pass values, pinned series).
   - Once idle they fetch the other views' buckets, then end 90 s after their last queued work or result
     (`WINDOW_IDLE_EXIT`). A request that queues nothing (stored, already queued, or given up by this load after its
-    retries) does not extend it: the UI repeats its requests on each pan, zoom and progress event.
+    retries) does not extend it: the UI repeats its requests on each pan, zoom and progress event. A waiting
+    on-demand load that no view asked about for 90 s is dropped instead of started.
   - They are stopped when the UI leaves the trace. A bucket request with nothing to fetch starts none.
-- Requests and focus changes go to the trace's running load (`LoadControl`).
-- Loads pause (no new tasks) while a Collect job runs.
+- Requests and focus changes go to the trace's load, running or waiting (`LoadControl`).
 - A full load starts only from "Load all samples" (the browser, Trace info), and again at app start when it was
   still requested. Nothing starts it automatically (since 2026-11-20).
 - Deleting a trace cancels its loads. Shutdown cancels and waits.
@@ -232,9 +239,10 @@ explicit full load: resumable (a restart fetches only the gaps; resumed at app s
 progress on the job UI, RAM-chosen workers. Traces loaded before keep their samples (trace 4 full, trace 5
 partial in the real store).
 
-Worker budget: on-demand loads take `choose_workers(4 − ngfx-mcp processes alive, free RAM)`; every ngfx-mcp
-process of the app counts in one `LIVE_PROCESSES`, and extra workers (a load's after its first, the analysis's stall
-workers) start only below `model::MAX_NGFX_PROCESSES` (6). Per-shader counters are named by each session's shader
+Process budget: one ngfx-mcp process in the app (`model::MAX_NGFX_PROCESSES` = 1; Nsight processes in parallel
+destabilise the driver). Every process is counted in the backend's `MetricLoader::live`, `Backend::open_mcp`
+refuses a connection while one is alive, and jobs, screenshot reads and loads take turns ("Load job" above): the
+analysis samples stalls on its own connection, a load has one worker. Per-shader counters are named by each session's shader
 index: every worker maps the store's reference shader names (entry point + hash) to its own session's indices, and
 the coordinator writes them in reference space, so a series never mixes two shaders (ROADMAP item done for the
 load; `AnalyzeOptions::occupancy_from_store` stays off until the analysis maps by name too).
@@ -242,7 +250,7 @@ load; `AnalyzeOptions::occupancy_from_store` stays off until the analysis maps b
 Per-pass / per-frame / per-range values are Nsight's own (next section, "Nsight-exact values"), never the stored
 samples.
 
-### Measured (2026-11-20, RTX 5090, 4 ngfx-mcp workers)
+### Measured (2026-11-20, RTX 5090, 4 ngfx-mcp workers; the app runs 1 since 2026-12-04, see "Load job")
 
 Probe: `cargo run -p ingest --release --example view_buckets -- <store copy> <trace> 4 1200 [--cold <view>]`, on a
 fresh import of `rt_bw16000_s300` (100 frames, 0.262 s, 43,062 PM samples; import 94.7 s) into a copy of the real

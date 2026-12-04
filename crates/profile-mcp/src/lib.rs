@@ -8,11 +8,13 @@
 //!   running — [`serve_stdio`].
 //!
 //! Tools work on the normalised store. Inside the app, a tool missing Nsight's exact values asks the app's metric
-//! load for them ([`ExactFetch`]); the tools never call Nsight themselves.
+//! load for them ([`ExactFetch`]), and the capture and job tools (collect, import, analyse, load metrics, job status,
+//! cancel) drive the app's job runner ([`AppControl`]); the tools never call Nsight themselves.
 
 mod allmetrics;
 mod analysis;
 mod compare_metrics;
+mod control;
 mod db;
 mod exact;
 mod fmt;
@@ -29,6 +31,7 @@ mod shaderprof;
 mod source;
 mod tools;
 
+pub use control::{APP_ACTION_TOOLS, AppControl, AppControlHandle, JobInfo, MAX_WAIT_S};
 pub use db::{APP_ID, LEGACY_APP_ID, MIN_SCHEMA_VERSION, Source, ToolError, app_data_dir, app_data_dir_for, check_schema, default_store_path, env_var_compat};
 pub use exact::{ExactFetch, TOOL_FETCH_MAX_VALUES, TOOL_FETCH_TIMEOUT};
 pub use fmt::MAX_RESULT_BYTES;

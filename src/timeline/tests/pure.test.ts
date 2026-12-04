@@ -41,7 +41,7 @@ import {
   TIME_SPLIT,
   WORDS,
 } from "../instances.ts";
-import { categorySeriesAt, dragModeOf, hitAt, targetSpan } from "../hit.ts";
+import { categorySeriesAt, dragModeOf, hitAt, selectionEdgeAt, targetSpan } from "../hit.ts";
 import { frameStep } from "../model.ts";
 import {
   ANN_LANE_H,
@@ -1367,6 +1367,18 @@ test("drag modes: plain drag selects, shift / alt drag pans, the gutter pans", (
   eq(dragModeOf({ shiftKey: true, altKey: false }, x), "pan");
   eq(dragModeOf({ shiftKey: false, altKey: true }, x), "pan");
   eq(dragModeOf({ shiftKey: false, altKey: false }, HEADER_W - 1), "pan");
+});
+
+test("selection edges: grabbed within the tolerance, nearer edge of a narrow range, none in the gutter", () => {
+  const a = HEADER_W + 100;
+  const b = HEADER_W + 300;
+  eq(selectionEdgeAt(a + 3, a, b, 4), 0, "start");
+  eq(selectionEdgeAt(b - 4, a, b, 4), 1, "end");
+  eq(selectionEdgeAt(a + 5, a, b, 4), -1, "inside, off the edges");
+  eq(selectionEdgeAt(b + 10, a, b, 4), -1, "outside");
+  eq(selectionEdgeAt(a + 1, a, a + 3, 4), 0, "narrow: the nearer edge");
+  eq(selectionEdgeAt(a, a, a, 4), 1, "zero width: the end");
+  eq(selectionEdgeAt(HEADER_W - 1, HEADER_W - 2, b, 4), -1, "the gutter");
 });
 
 test("double-click spans: action, queue range, marker, frame, annotation, gap; none for categories", () => {

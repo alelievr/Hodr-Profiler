@@ -87,6 +87,13 @@ Decisions behind each item are in the linked docs; numbers come from measurement
 
 ## Done (uncommitted)
 
+- **MCP capture and job tools** (2026-12-03, user ask: "Add missing features for the MCP (capture, etc.)"; 37 tools).
+  The MCP could only read traces imported in the UI. Added `collect_trace`, `import_trace`, `analyze_trace`,
+  `estimate_analysis`, `load_metrics`, `job_status`, `cancel_job` (through the running app's job runner,
+  `AppControl`), and `trace_screenshot` (an image block, also over stdio). New job log behind the emitter. Agent
+  runs cannot start or stop work. docs/AGENT.md "Capture and job tools". Not live-tested yet: a capture started
+  from a terminal Claude against the running app.
+
 - **Precise time-range selection** (2026-11-26, user: "drag on timeline should select a PRECISE time range, double
   click on a marker selects the time range of this marker, shift drag or alt drag pans"). Timeline: drag = exact
   `[t0, t1]` (overlay-only preview), shift / alt-drag = pan, double-click on a marker / queue range / action / frame /
@@ -292,7 +299,9 @@ Decisions behind each item are in the linked docs; numbers come from measurement
   - All 363 metrics of a capture are stored in the background. Sub-metric 0 is stored per PM sample and the other
     sub-metrics are derived from it (checked against fetched samples). Ratios keep 0/0 = no data.
   - The load runs beside the job queue:
-    - 4 ngfx-mcp workers, fewer when free RAM is low;
+    - 4 ngfx-mcp workers, fewer when free RAM is low (**since 2026-12-04: 1 worker, one ngfx-mcp process in the
+      app at a time**: parallel Nsight processes destabilise the driver, captures lost their NVIDIA markers; a job
+      stops the running load, which resumes after it; docs/ALL_METRICS.md "Load job");
     - order: the analysis window, then the view in focus, then the rest;
     - resumable and cancellable, with progress on the job UI;
     - starts after the analysis, or from "Load all metrics".

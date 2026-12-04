@@ -131,6 +131,17 @@ export function dragModeOf(e: { shiftKey: boolean; altKey: boolean }, x: number)
   return e.shiftKey || e.altKey || x < HEADER_W ? "pan" : "select";
 }
 
+/** Edge of the selected range grabbed at x (CSS px; xa / xb its start / end x): 0 = start, 1 = end, -1 = none. Within
+ *  `tol` px of an edge; when both are that close (a narrow range), the nearer one, the end on a tie (so a zero-width
+ *  range still grows to the right). Only in the plot (x ≥ HEADER_W). */
+export function selectionEdgeAt(x: number, xa: number, xb: number, tol: number): 0 | 1 | -1 {
+  if (x < HEADER_W) return -1;
+  const da = Math.abs(x - xa);
+  const db = Math.abs(x - xb);
+  if (da > tol && db > tol) return -1;
+  return db <= da ? 1 : 0;
+}
+
 /**
  * Exact time span [t0, t1] (ns) of a hit target that is a timed item: an action (or the action of a stall bar), a
  * queue range (pipeline, submit, barrier…), a debug marker, a frame, a context, an annotation span, an idle gap, a

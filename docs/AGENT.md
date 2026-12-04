@@ -9,8 +9,10 @@ added 2026-11-20. Crates `crates/profile-mcp`
 
 ## Rules the agent works by
 
-- It reads the **normalised DuckDB store** only. No tool talks to Nsight live: imports already did the
-  chatty `ngfx-mcp` work, and every tool answers in milliseconds.
+- The analysis tools read the **normalised DuckDB store** only. No analysis tool talks to Nsight live: imports
+  already did the chatty `ngfx-mcp` work, and every analysis tool answers in milliseconds. New data (captures,
+  imports, analyses, metric loads) comes from the app's background jobs, which the capture and job tools start
+  and follow (see "Capture and job tools").
 - Triage top-down, NVIDIA's P3 method: frame → top passes by GPU time → top limiter per pass → stall
   breakdown → occupancy limiter → fix candidates with a headroom range. The `triage_guide` tool returns the
   playbook: the order of work, the warp-stall taxonomy groups, the headroom rule (`t_new ≥ t·(1−f)`, capped
@@ -186,6 +188,41 @@ Measured on scene_viewer, an app whose shaders are built with debug info: shader
 DXC's `-fspv-debug=vulkan-with-source` was rejected: it changes the optimised code (+34% instructions on
 `gather_far`). Captures without debug info have SPIR-V lines only: map them by entry point with
 `find_shader_source`. This advice is the tools' `DEBUG_INFO_NOTE`.
+
+## Capture and job tools (2026-12-03, `crates/profile-mcp/src/control.rs`)
+
+Until now the MCP could only read traces someone had already imported in the UI. These tools let a terminal
+Claude get new data itself. They go through the **running app** (`ProfileServer::with_app_control`,
+`profile_mcp::AppControl`, implemented by `src-tauri/src/mcp.rs::AppJobs`): the app owns the store and the
+job runner and spawns `ngfx-mcp`. The tools queue the same jobs as the UI's commands, so a job started here
+shows in the UI's job list, and the UI opens the trace an import creates. The stdio binary has no app and
+answers `app_not_running` (with a hint to use `--print-config`). The one exception is `trace_screenshot`.
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `collect_trace` | `executable` (absolute), `arguments?`, `working_dir?`, `trigger?` (frame \| submit \| timer, default frame), `trigger_value?` (100), `limit_frames?` (3) or `limit_submits?` (1 for submit triggers), `preset?` (timing \| metrics (default) \| shader_profiling), `metrics?`, `wait_s?` | `{job, request, note}`. The app launches the program under GPU Trace, captures, imports (`collect_verified` retakes an overflowing capture), then queues the analysis. Defaults = the Collect dialog's. |
+| `import_trace` | `path` (absolute `.ngfx-gputrace`), `metrics?`, `wait_s?` | `{job, already_imported_as?}` (a re-import makes a new trace). |
+| `analyze_trace` | `trace?`, `frames?` or `t0_ns, t1_ns` and/or `frame_start, frame_end`, `wait_s?` | `{job, trace, estimate?}`. A covering queued / running analysis is returned instead (`analyze_trace_in`). |
+| `estimate_analysis` | `trace?`, `t0_ns?` (0), `t1_ns?` (trace end), `budget_ms?` | `{trace, estimate {t0_ns, t1_ns, capped, frames, actions, value_calls, stall_actions, series_samples, occupancy_samples, estimated_s, requested_s}}`. |
+| `load_metrics` | `trace?`, `metrics?` (≤ 64 catalog indices; none = every metric, the full load), `wait_s?` | `{job, trace, scope, load_status}`; `job: null` when nothing is left to load. |
+| `job_status` | `job_id?`, `wait_s?`, `limit?` (20) | One job, or every queued / running job, then the recent finished ones: `{job_id, kind, label, state (queued \| running \| done \| error \| cancelled), phase, done, total, progress_pct, message, trace_id, error, window_*, queued/started/ended_at_ms, elapsed_s, follow_up_job (an import's analysis), next}`. |
+| `cancel_job` | `job_id` | `{cancel_requested, job}` (waits up to 5 s for the job to stop). |
+| `trace_screenshot` | `trace?`, `index?` (0), `full?` (false: the ~320 px thumbnail) | JSON (size, count) + an **image content block** (PNG). Reads the store, so it also works over stdio. In the app, a trace imported before schema v13 has its screenshots read from the file first. |
+
+- `wait_s` (0–300, `MAX_WAIT_S`) blocks the call until the job finishes. Past that, the result says the job is
+  still running, and the caller polls with `job_status(job_id, wait_s)`. A capture takes ≈ 40–60 s plus the
+  import. An analysis of 100 frames takes minutes, so call `estimate_analysis` first.
+- **Job log** (`src-tauri/src/joblog.rs`): `Backend::new` wraps the event emitter, so every `job-progress` /
+  `job-done` also updates a per-job record. `enqueue` records queued jobs. Jobs with no event yet come from the
+  queue or the metric loader. The log keeps 100 finished jobs. The follow-up analysis of a finished import or
+  collect is linked by trace id.
+- **Agent runs stay read-only.** The tools that start or stop work (`APP_ACTION_TOOLS`: collect, import,
+  analyze, load_metrics, cancel_job) are refused (`not_allowed`) to calls carrying `X-Agent-Run`, and the runner
+  adds them to `--disallowedTools`. `job_status`, `estimate_analysis` and `trace_screenshot` stay available to
+  agent runs.
+- Not exposed: deleting traces or insights, and changing settings.
+- Tests: `crates/profile-mcp/tests/control.rs` (fake `AppControl`: validation, Collect-dialog defaults, wait cap,
+  agent-run refusal, screenshot image outside the size cap, no-app errors) and `joblog.rs` unit tests.
 
 ## Using it from Claude Code in a terminal
 

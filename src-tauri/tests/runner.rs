@@ -216,10 +216,10 @@ fn import_then_auto_analysis_then_breakdown_commands() {
     // get_pass_breakdown: the InterlockColor pass
     let detail = b.trace_detail(id).unwrap();
     let pass = detail.passes.iter().find(|p| p.label.ends_with("LockColor/vkCmdDrawIndexed #0")).expect("pass").key;
-    let pb = b.pass_breakdown(id, pass, None, None, None).unwrap();
+    let pb = b.pass_breakdown(id, pass, None, None, None, None).unwrap();
     assert_eq!(pb.frames_analysed, 3);
     assert_eq!(pb.stalls[0].reasons[0].type_index, 13);
-    assert_eq!(b.pass_breakdown(id, pass, Some(2), Some(2), None).unwrap().frames_analysed, 1);
+    assert_eq!(b.pass_breakdown(id, pass, Some(2), Some(2), None, None).unwrap().frames_analysed, 1);
     let pj = serde_json::to_value(&pb).unwrap();
     assert!(pj["stalls"][0]["reasons"][0]["pct"].as_f64().unwrap() > 80.0);
     assert!(pj["metrics"][0]["stats"]["median"].is_number());

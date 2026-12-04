@@ -173,7 +173,7 @@ pub struct LoadControl {
     cv: Condvar,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ControlInner {
     /// On-demand windows: (metrics, t0, t1).
     requests: Vec<(Vec<u32>, f64, f64)>,
@@ -267,6 +267,15 @@ impl LoadControl {
 
     pub fn is_full(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).full
+    }
+
+    /// A fresh control (not cancelled, not paused) carrying this one's unanswered requests, focus and full flag: for
+    /// a load stopped before it took them and started again later (the app stops a load for a job).
+    pub fn renewed(&self) -> Self {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let c = Self::default();
+        *c.inner.lock().unwrap_or_else(|e| e.into_inner()) = ControlInner { changed: true, ..g.clone() };
+        c
     }
 
     pub fn set_paused(&self, paused: bool) {

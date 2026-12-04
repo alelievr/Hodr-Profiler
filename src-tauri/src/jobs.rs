@@ -2,6 +2,10 @@
 //! job gets its own store connection and its own `ngfx-mcp.exe` process, which is killed (dropped) when
 //! the job ends, fails or is cancelled. Every successful import or collect queues an analyze job for
 //! the new trace.
+//!
+//! The app runs one ngfx-mcp process at a time (`model::MAX_NGFX_PROCESSES`; Nsight processes in parallel
+//! destabilise the driver): a job takes ngfx-mcp exclusively (`Backend::acquire_nsight`), which stops the running
+//! metric load until the job is done (`metric_loader`).
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -286,6 +290,7 @@ impl Backend {
             log::info!("job {id}: queued {} {}", spec.kind(), spec.label());
             let kind = spec.kind();
             let label = spec.label();
+            self.job_log.queued(id, kind, &label, target, window);
             st.queue.push_back(Job { id, spec, cancel: Arc::new(AtomicBool::new(false)) });
             let waiting = st.running.is_some() || st.queue.len() > 1;
             (id, waiting.then_some((kind, label)))
@@ -395,11 +400,6 @@ impl Backend {
             let Some(job) = job else { break };
             let id = job.id;
             let t = Instant::now();
-            // a capture measures the app: metric loads stop taking work meanwhile
-            let collecting = matches!(job.spec, JobSpec::Collect { .. });
-            if collecting {
-                self.pause_metric_loads(true);
-            }
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_job(&job))).unwrap_or_else(|p| {
                 let msg = p
                     .downcast_ref::<&str>()
@@ -416,9 +416,6 @@ impl Backend {
                 done.error,
                 done.cancelled
             );
-            if collecting {
-                self.pause_metric_loads(false);
-            }
             {
                 let mut st = lock(&self.jobs.state);
                 st.running = None;
@@ -453,7 +450,7 @@ impl Backend {
         log::info!("job runner stopped");
     }
 
-    fn run_job(&self, job: &Job) -> JobDone {
+    fn run_job(self: &Arc<Self>, job: &Job) -> JobDone {
         let mut progress = ProgressReporter::new(Arc::clone(&self.emit), job.id, job.spec.kind(), &job.spec.label());
         progress.set_target(job.spec.analyzed_trace(), job.spec.analyzed_window());
         let mut new_traces = HashSet::new();
@@ -474,7 +471,7 @@ impl Backend {
         }
     }
 
-    fn run_job_inner(&self, job: &Job, progress: &mut ProgressReporter, new_traces: &mut HashSet<TraceId>) -> Result<TraceId, String> {
+    fn run_job_inner(self: &Arc<Self>, job: &Job, progress: &mut ProgressReporter, new_traces: &mut HashSet<TraceId>) -> Result<TraceId, String> {
         let cancel = &job.cancel;
         let check_cancel = || if cancel.load(Ordering::SeqCst) { Err("Cancelled.".to_string()) } else { Ok(()) };
 
@@ -486,6 +483,11 @@ impl Backend {
         let settings = self.settings();
         check_cancel()?;
 
+        // one ngfx-mcp at a time: the running metric load stops for the job and resumes after it
+        if let Some(busy) = self.nsight_busy() {
+            progress.report("start", 0, 0, &format!("Waiting for ngfx-mcp: {busy}"));
+        }
+        let nsight = self.acquire_nsight(cancel, &format!("job {}", job.id))?;
         let exe = settings.ngfx_exe_path();
         let mut mcp: Box<dyn JobMcp> = Box::new(self.open_mcp(exe.as_deref(), Arc::clone(cancel)).map_err(|e| describe_mcp_error(&e))?);
         let mut report = |p: &str, d: u64, t: u64, m: &str| progress.report(p, d, t, m);
@@ -494,11 +496,11 @@ impl Backend {
         let result = (|| match &job.spec {
             JobSpec::Analyze { trace_id, frames, window, .. } => {
                 mcp.set_timeout_ms(IMPORT_TIMEOUT_MS);
-                // the stall phase runs on up to 4 ngfx-mcp processes (this one included), as many as the available
-                // RAM holds once the trace is open here (model::analysis_stall_workers) and the app's process limit
-                // allows (model::MAX_NGFX_PROCESSES: a refused worker is reported gone, the phase goes on without it)
+                // the stall phase runs on this one ngfx-mcp process: extra workers are capped by
+                // model::analysis_stall_workers / model::MAX_NGFX_PROCESSES (1), and a refused one would be
+                // reported gone (the phase goes on without it)
                 let factory = |c: Arc<AtomicBool>| -> ngfx_client::Result<Box<dyn McpCall + Send>> {
-                    let mut m = self.open_extra_mcp(exe.as_deref(), c)?;
+                    let mut m = self.open_mcp(exe.as_deref(), c)?;
                     m.set_timeout_ms(IMPORT_TIMEOUT_MS);
                     Ok(Box::new(m))
                 };
@@ -551,14 +553,76 @@ impl Backend {
                 Ok(id)
             }
         })();
-        // Kill ngfx-mcp before reporting the job as done.
+        // Kill ngfx-mcp before reporting the job as done, then let the metric loads go on.
         drop(mcp);
+        drop(nsight);
         if result.is_err() {
             if let Ok(after) = store.trace_ids() {
                 new_traces.extend(after.into_iter().filter(|id| !before.contains(id)));
             }
         }
         result
+    }
+
+    /// The queued or running analyze job of `trace`, if any.
+    pub(crate) fn analysis_job_of(&self, trace: TraceId) -> Option<u64> {
+        let st = lock(&self.jobs.state);
+        if st.running_trace == Some(trace) {
+            return st.running.as_ref().map(|r| r.0);
+        }
+        st.queue.iter().find(|j| j.spec.analyzed_trace() == Some(trace)).map(|j| j.id)
+    }
+
+    /// A job of the queue (queued or running) that has no event yet.
+    fn queued_job_info(&self, id: u64) -> Option<profile_mcp::JobInfo> {
+        let st = lock(&self.jobs.state);
+        let (spec, state) = if st.running.as_ref().is_some_and(|r| r.0 == id) {
+            (st.running_spec.clone()?, "running")
+        } else {
+            (st.queue.iter().find(|j| j.id == id)?.spec.clone(), "queued")
+        };
+        let w = spec.analyzed_window();
+        Some(profile_mcp::JobInfo {
+            job_id: id,
+            kind: spec.kind().into(),
+            label: spec.label(),
+            state: state.into(),
+            trace_id: spec.analyzed_trace(),
+            window_start_ns: w.map(|w| w.0),
+            window_end_ns: w.map(|w| w.1),
+            ..Default::default()
+        })
+    }
+
+    /// A job's state for the MCP job tools: its log record, else the queue or the metric loads; an import / collect
+    /// that finished gets its follow-up analysis job.
+    pub fn job_info(&self, id: u64) -> Option<profile_mcp::JobInfo> {
+        let j = self.job_log.get(id).or_else(|| self.queued_job_info(id)).or_else(|| self.metric_job_info(id))?;
+        if j.state == "done" && j.follow_up_job.is_none() && matches!(j.kind.as_str(), "import" | "collect") {
+            if let Some(a) = j.trace_id.and_then(|t| self.analysis_job_of(t)) {
+                self.job_log.set_follow_up(id, a);
+                return self.job_log.get(id);
+            }
+        }
+        Some(j)
+    }
+
+    /// Every job the app knows (unfinished first, then the most recently finished).
+    pub fn job_list(&self) -> Vec<profile_mcp::JobInfo> {
+        self.job_log.all().into_iter().map(|j| if j.finished() { self.job_info(j.job_id).unwrap_or(j) } else { j }).collect()
+    }
+
+    /// Wait for a job to finish, up to `timeout`; its state then (`None`: unknown id). A finished import / collect
+    /// also waits briefly for its follow-up analysis to be queued, so the answer can name it.
+    pub fn wait_job(&self, id: u64, timeout: Duration) -> Option<profile_mcp::JobInfo> {
+        self.job_info(id)?;
+        self.job_log.wait_until(timeout, || self.job_info(id).is_none_or(|j| j.finished()));
+        let j = self.job_info(id)?;
+        if j.state == "done" && j.follow_up_job.is_none() && matches!(j.kind.as_str(), "import" | "collect") {
+            self.job_log.wait_until(Duration::from_millis(500), || self.job_info(id).is_some_and(|j| j.follow_up_job.is_some()));
+            return self.job_info(id);
+        }
+        Some(j)
     }
 
     /// Cancel analyze jobs of `trace` (queued ones are dropped, a running one is cancelled and awaited

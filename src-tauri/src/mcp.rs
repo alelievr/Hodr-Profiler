@@ -1,5 +1,6 @@
-//! The agent's MCP server (crates/profile-mcp, docs/AGENT.md): read-only trace-analysis tools over the
-//! app's store, served on 127.0.0.1 (random port, bearer token) while the app runs. DuckDB lets one
+//! The agent's MCP server (crates/profile-mcp, docs/AGENT.md): trace-analysis tools over the app's store, plus
+//! captures, imports, analyses, metric loads and job control through this app's job runner ([`AppJobs`]), served
+//! on 127.0.0.1 (random port, bearer token) while the app runs. DuckDB lets one
 //! process hold the database, so while the app runs Claude reaches the store through here.
 //!
 //! Started at setup when `Settings::mcp_server` is on (a change applies at the next start), stopped on
@@ -8,12 +9,16 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use profile_mcp::{HttpOptions, HttpServer, InsightSink, ProfileServer, Selection, SelectionHandle, Source};
+use std::time::Duration;
+
+use model::{CollectRequest, ImportOptions, TraceId};
+use profile_mcp::{AppControl, HttpOptions, HttpServer, InsightSink, JobInfo, ProfileServer, Selection, SelectionHandle, Source};
 use serde_json::Value;
 use tauri::State;
 
 use crate::backend::Backend;
 use crate::db::lock;
+use crate::jobs::JobSpec;
 
 pub struct McpState {
     server: Mutex<Option<HttpServer>>,
@@ -48,6 +53,8 @@ pub fn start(backend: &Arc<Backend>, app_data_dir: &Path, sink: Option<InsightSi
     let server = server.with_source_repo(move || b.settings().source_repo_path().filter(|p| p.is_dir()));
     let b = Arc::clone(backend);
     let server = server.with_include_dirs(move || b.settings().shader_include_dirs);
+    // captures, imports, analyses, metric loads and jobs (docs/AGENT.md "Capture and job tools")
+    let server = server.with_app_control(Arc::new(AppJobs(Arc::clone(backend))));
     match HttpServer::start(server, opts) {
         Ok(s) => {
             log::info!("mcp: serving {} (endpoint + token in {})", s.url(), profile_mcp::endpoint_file_in(app_data_dir).display());
@@ -56,6 +63,68 @@ pub fn start(backend: &Arc<Backend>, app_data_dir: &Path, sink: Option<InsightSi
         Err(e) => log::error!("mcp: server not started: {e}"),
     }
     state
+}
+
+/// The capture and job tools' view of the app: the same job runner and metric loads as the UI's commands, so a job
+/// started here shows in the UI's job list (and the UI opens the trace an import creates).
+pub struct AppJobs(pub Arc<Backend>);
+
+impl AppControl for AppJobs {
+    fn collect(&self, req: CollectRequest, options: ImportOptions) -> Result<u64, String> {
+        if req.executable.trim().is_empty() {
+            return Err("No executable given.".into());
+        }
+        Ok(self.0.enqueue(JobSpec::Collect { request: req, options }))
+    }
+
+    fn import(&self, path: String, options: ImportOptions) -> Result<u64, String> {
+        Ok(self.0.enqueue(JobSpec::Import { path, options }))
+    }
+
+    fn analyze(&self, trace: TraceId, frames: Option<u32>, span: Option<(f64, f64)>, frame_range: Option<(u32, u32)>) -> Result<u64, String> {
+        self.0.analyze_trace_in(trace, frames, span, frame_range)
+    }
+
+    fn estimate_analysis(&self, trace: TraceId, t0: f64, t1: f64, budget_ms: Option<f64>) -> Result<model::AnalysisEstimate, String> {
+        self.0.estimate_analysis(trace, t0, t1, budget_ms)
+    }
+
+    fn load_metrics(&self, trace: TraceId, metrics: Vec<u32>) -> Result<u64, String> {
+        if metrics.is_empty() { self.0.load_all_metrics(trace) } else { self.0.load_metric_samples(trace, metrics) }
+    }
+
+    fn metric_load_status(&self, trace: TraceId) -> Result<model::MetricLoadStatus, String> {
+        self.0.metric_load_status(trace)
+    }
+
+    fn job(&self, id: u64) -> Option<JobInfo> {
+        self.0.job_info(id)
+    }
+
+    fn jobs(&self) -> Vec<JobInfo> {
+        self.0.job_list()
+    }
+
+    fn wait_job(&self, id: u64, timeout: Duration) -> Option<JobInfo> {
+        self.0.wait_job(id, timeout)
+    }
+
+    fn cancel_job(&self, id: u64) -> bool {
+        if !self.0.job_info(id).is_some_and(|j| !j.finished()) {
+            return false;
+        }
+        self.0.cancel_job(id);
+        true
+    }
+
+    fn ensure_screenshots(&self, trace: TraceId) -> Result<(), String> {
+        let s = self.0.ensure_trace_screenshots(trace)?;
+        match (s.screenshots.is_empty(), s.file_missing, s.error) {
+            (true, true, _) => Err("the trace file is no longer where it was imported from".into()),
+            (true, _, Some(e)) => Err(e),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl McpState {

@@ -2,8 +2,11 @@
 
 /// Sent as the server's `instructions`: the flow in a few lines, pointing at `triage_guide`.
 pub const INSTRUCTIONS: &str = "\
-Hodr Profiler store: NVIDIA GPU Trace data (Nsight Graphics) already imported and normalised. All tools but \
-report_insight are read-only and fast; nothing here talks to Nsight live. Triage top-down (NVIDIA P3 method): \
+Hodr Profiler store: NVIDIA GPU Trace data (Nsight Graphics) already imported and normalised. The analysis tools are \
+read-only and fast. To get new data, the running app does the Nsight work as background jobs: collect_trace (launch \
+an application and capture it), import_trace (.ngfx-gputrace file), analyze_trace (SM breakdown; estimate_analysis \
+first), load_metrics; follow them with job_status (wait_s) and stop them with cancel_job. trace_screenshot shows what a \
+trace captured. Triage top-down (NVIDIA P3 method): \
 list_traces -> trace_overview -> insights (findings already recorded: build on them, do not repeat them) -> frame_summary (frame -> top passes by GPU time, idle gaps) -> pass_stats \
 (per pass: duration + metrics with reliability) -> pass_frames (per-frame values: which frames spike) -> query_range / metric_in_range / api_calls for evidence -> \
 pass_breakdown / action_stalls / range_stall_cycles / occupancy_limiter (analysis window; trace_overview.analysis says if analysed; stalls and pipes in cycles) \

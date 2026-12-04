@@ -34,6 +34,8 @@ pub struct Ctx<'a> {
     pub include_dirs: &'a [String],
     /// Fetch of Nsight's exact values through the app (`None`: stdio binary, read the store only).
     pub exact: Option<&'a crate::exact::ExactFetch>,
+    /// The running app's captures, imports, analyses and jobs (`None`: stdio binary).
+    pub control: Option<&'a dyn crate::control::AppControl>,
 }
 
 type Handler = Box<dyn Fn(&Ctx<'_>, Value) -> ToolResult<Value> + Send + Sync>;
@@ -83,9 +85,26 @@ fn def_with<P: DeserializeOwned + JsonSchema + 'static>(
     f: fn(&Ctx<'_>, P) -> ToolResult<Value>,
     read_only: bool,
 ) -> ToolDef {
-    let tool = Tool::new(name, description, schema_of::<P>()).with_annotations(
-        ToolAnnotations::new().read_only(read_only).destructive(false).idempotent(read_only).open_world(false),
-    );
+    def_annotated(name, description, f, ToolAnnotations::new().read_only(read_only).destructive(false).idempotent(read_only).open_world(false))
+}
+
+/// A tool that starts or stops work in the app (capture, import, analysis, metric load, cancel).
+fn def_action<P: DeserializeOwned + JsonSchema + 'static>(
+    name: &'static str,
+    description: &'static str,
+    f: fn(&Ctx<'_>, P) -> ToolResult<Value>,
+    open_world: bool,
+) -> ToolDef {
+    def_annotated(name, description, f, ToolAnnotations::new().read_only(false).destructive(false).idempotent(false).open_world(open_world))
+}
+
+fn def_annotated<P: DeserializeOwned + JsonSchema + 'static>(
+    name: &'static str,
+    description: &'static str,
+    f: fn(&Ctx<'_>, P) -> ToolResult<Value>,
+    annotations: ToolAnnotations,
+) -> ToolDef {
+    let tool = Tool::new(name, description, schema_of::<P>()).with_annotations(annotations);
     let handler: Handler = Box::new(move |ctx, args| {
         let args = if args.is_null() { json!({}) } else { args };
         let p: P = serde_json::from_value(args)
@@ -125,6 +144,14 @@ static TOOLS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
         def("find_shader_source", "Candidate locations in the source repository of a trace shader (shader_index) or an entry point name: ranked file:line of the entry point with a confidence and the evidence (entry point definition, stage from the file and its attributes, resource and type names from the shader's SPIR-V hot lines found in the source or its includes, with the lines using them); for shaders built with debug info, their source files mapped onto the repo (debug_info_files). Use it for shaders whose hotspots are SPIR-V lines (source_kind intermediate); cite the candidate file:line in sourceRefs (origin repo). The mapping is by entry point, not line-exact.", find_shader_source),
         def("get_selection", "What the user has selected in the Hodr Profiler app (trace, selected time range and the frames containing it, visible window, action, pass, queue range, metric), resolved to labels and time ranges. time_range is the selection: precise=true for a timeline drag or a double-clicked marker / action / frame (use t0_ns/t1_ns with the time-range tools; frame-range tools cover the containing frames), precise=false for whole frames. Use for 'explain this selection'.", get_selection),
         def("insights", "Insights already recorded for a trace by report_insight (earlier runs included), newest first: id, run id / mode, created time, title, finding, category, severity, confidence, scope (pass, action, frames, time range), evidence (claimed value, unit, recomputed actual, the pass / action / frames / time range it is about), headroom, fix candidates, sourceRefs. Filter by pass_key / pass_label or run_id; paged. Call it before a triage / investigate: do not repeat a recorded finding; build on it or contradict it with new evidence.", crate::insights_read::insights),
+        def("trace_screenshot", "The screenshot Nsight stored in a trace (taken at the end of the capture), as an image: see what was captured (scene, view, resolution). Thumbnail (~320 px) by default, full=true for the full PNG. Works without the app when the trace's screenshots were read at import.", crate::control::trace_screenshot),
+        def_action("collect_trace", "Capture a NEW GPU trace: the app launches the given executable under Nsight Graphics GPU Trace on this machine, captures limit_frames frames (default 3) from trigger_value (default frame 100) with a preset (timing / metrics (default) / shader_profiling), imports the trace and queues its SM breakdown analysis. Returns a job id at once, or waits up to wait_s (max 300 s; a capture takes ~40-60 s plus the import). Follow with job_status. Needs the running app; Nsight >= 2026.4 installed.", crate::control::collect_trace, true),
+        def_action("import_trace", "Import an existing Nsight Graphics GPU Trace file (.ngfx-gputrace, absolute path) into the store; the app then queues its SM breakdown analysis. Returns a job id at once, or waits up to wait_s (max 300 s). Says when the same file was imported before (a re-import makes a new trace). Needs the running app.", crate::control::import_trace, false),
+        def_action("analyze_trace", "Run (or extend) the SM breakdown analysis of a trace: the default window (first `frames` frames with metrics, default 100) or an explicit window (t0_ns..t1_ns and/or frame_start..frame_end). Feeds pass_breakdown, action_stalls, range_stall_cycles, shaders_in_flight, shader_hotspots, shader_lines. A queued or running analysis covering the request is returned instead of a new job. Long: call estimate_analysis first for a window, then job_status. Needs the running app.", crate::control::analyze_trace, false),
+        def("estimate_analysis", "What analysing a window [t0_ns, t1_ns) of a trace would cost before running analyze_trace: estimated Nsight time, frames, actions, value calls, stall actions and samples still to read; with budget_ms the window's end moves earlier until it fits (capped). Default window: the whole trace. Needs the running app.", crate::control::estimate_analysis),
+        def_action("load_metrics", "Load metric samples into the store through Nsight: the whole series of the given metric_catalog indices, or (no metrics) every metric of the capture over the whole trace (minutes, several ngfx-mcp processes). Then metric_stats / metric_in_range read them. Returns the load job and the trace's load status. Needs the running app.", crate::control::load_metrics, false),
+        def("job_status", "The app's background jobs (collect, import, analyze, metric loads): with job_id one job's state (queued / running / done / error / cancelled), phase, progress, trace, error and the follow-up analysis job of an import; wait_s (max 300) waits for it to finish. Without job_id: every queued / running job, then the recent finished ones. Needs the running app.", crate::control::job_status),
+        def_action("cancel_job", "Cancel a queued or running job of the app (a capture, import, analysis or metric load); a cancelled import or capture leaves no partial trace. Needs the running app.", crate::control::cancel_job, false),
         def_write("report_insight", "Record one finding with checked evidence (the only writing tool). Every evidence value is recomputed from the store: off by more than max(2%, the p10-p90 spread across frames) or naming unknown ids rejects the insight with the actual values; headroom.optimisticPct must stay under the cited stall fraction and 100 - the busiest unit's % of peak. Call once per finding; fix and retry on rejection.", insight::report_insight),
     ]
 });
@@ -140,12 +167,20 @@ pub fn find(name: &str) -> Option<&'static ToolDef> {
 /// Run a tool by name with JSON arguments; the result is size-capped.
 pub fn call(ctx: &Ctx<'_>, name: &str, args: Value) -> ToolResult<Value> {
     let t = find(name).ok_or_else(|| ToolError::new("unknown_tool", format!("no tool named {name}")))?;
-    (t.handler)(ctx, args)
-        .map(|mut v| {
-            crate::shaderprof::annotate(ctx.conn, &mut v);
-            v
-        })
-        .map(cap_size)
+    if ctx.run_id.is_some() && crate::control::APP_ACTION_TOOLS.contains(&name) {
+        return Err(ToolError::new("not_allowed", format!("{name} starts or stops work in the app: not available to the app's agent runs"))
+            .hint("agent runs are read-only triage; ask the user to start it from the app"));
+    }
+    (t.handler)(ctx, args).map(|mut v| {
+        crate::shaderprof::annotate(ctx.conn, &mut v);
+        // an image travels as its own content block, outside the size cap
+        let image = v.as_object_mut().and_then(|m| m.remove(crate::control::IMAGE_KEY));
+        let mut v = cap_size(v);
+        if let (Some(img), Value::Object(m)) = (image, &mut v) {
+            m.insert(crate::control::IMAGE_KEY.into(), img);
+        }
+        v
+    })
 }
 
 // ------------------------------------------------------------------------------------------------

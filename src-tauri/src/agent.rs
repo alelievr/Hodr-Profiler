@@ -414,6 +414,12 @@ pub struct CliOptions {
 pub fn claude_args(o: &CliOptions) -> Vec<String> {
     let mut allowed: Vec<String> = READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect();
     allowed.push(format!("{TOOL_PREFIX}*"));
+    // read-only triage: none of the tools that start or stop work in the app (captures, imports, analyses, loads)
+    let denied: Vec<String> = DENIED_TOOLS
+        .iter()
+        .map(|s| s.to_string())
+        .chain(profile_mcp::APP_ACTION_TOOLS.iter().map(|t| format!("{TOOL_PREFIX}{t}")))
+        .collect();
     let mut a: Vec<String> = vec![
         "-p".into(),
         "--output-format".into(),
@@ -426,7 +432,7 @@ pub fn claude_args(o: &CliOptions) -> Vec<String> {
         "--allowedTools".into(),
         allowed.join(","),
         "--disallowedTools".into(),
-        DENIED_TOOLS.join(","),
+        denied.join(","),
         // anything not pre-approved is denied, never prompted
         "--permission-mode".into(),
         "dontAsk".into(),
@@ -1278,6 +1284,9 @@ mod tests {
         assert_eq!(a[i + 1], "Read,Grep,Glob,mcp__hodr-profiler__*");
         let d = a.iter().position(|x| x == "--disallowedTools").unwrap();
         assert!(a[d + 1].contains("Bash") && a[d + 1].contains("Edit") && a[d + 1].contains("WebFetch"));
+        for t in ["collect_trace", "import_trace", "analyze_trace", "load_metrics", "cancel_job"] {
+            assert!(a[d + 1].split(',').any(|x| x == format!("mcp__hodr-profiler__{t}")), "{t} must be denied: {}", a[d + 1]);
+        }
         assert!(s.contains("--resume abc") && s.contains("--max-budget-usd 1.00") && s.contains("--model sonnet"));
         assert!(!claude_args(&CliOptions::default()).iter().any(|x| x == "--resume" || x == "--model"));
     }

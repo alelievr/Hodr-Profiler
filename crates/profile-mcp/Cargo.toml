@@ -25,6 +25,7 @@ axum = { version = "=0.8.9", default-features = false, features = ["http1", "tok
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-std", "time"] }
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
+base64 = "0.23"
 
 [dev-dependencies]
 ingest.workspace = true

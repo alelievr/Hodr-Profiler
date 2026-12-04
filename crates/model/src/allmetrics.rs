@@ -329,15 +329,15 @@ impl Coverage {
 // Workers
 // ------------------------------------------------------------------------------------------------
 
-/// Default parallel ngfx-mcp workers of a metric load (measured: 1 → 164 s, 2 → 104 s, 4 → 56 s, 8 → 138 s for
-/// 16 full series of rt_scene trace 4).
-pub const DEFAULT_LOAD_WORKERS: usize = 4;
+/// ngfx-mcp workers of a metric load: one. Nsight processes running in parallel destabilise the driver (captures
+/// taken while an import and a load ran lost their NVIDIA markers), so the app runs one `ngfx-mcp.exe` at a time
+/// ([`MAX_NGFX_PROCESSES`], 2026-12-04). Measured with parallel workers on 16 full series of rt_scene trace 4:
+/// 1 → 164 s, 2 → 104 s, 4 → 56 s, 8 → 138 s; the speed-up is given up for stability.
+pub const DEFAULT_LOAD_WORKERS: usize = 1;
 /// ngfx-mcp processes the app runs at once, counting every one (jobs, screenshot reads, loads, analysis workers):
-/// each holds its open trace (≈ 4-5 GiB for a large one), and loads of several traces plus an analysis would
-/// otherwise add up with no bound. A process a job or a load cannot do without (its first) always starts; the extra
-/// workers of loads and of the analysis's stall phase start only below this (a full load's 4 workers beside a
-/// foreground job and one on-demand load).
-pub const MAX_NGFX_PROCESSES: usize = DEFAULT_LOAD_WORKERS + 2;
+/// one. Every connection is refused while another process is alive (`metric_loader::open_mcp`); jobs and loads
+/// take turns on it (`src-tauri/src/metric_loader.rs`: a job stops the running load, which resumes after it).
+pub const MAX_NGFX_PROCESSES: usize = 1;
 /// RAM one ngfx-mcp worker holds with a 100-frame ray-tracing trace (rt_scene) open: 4.95 GB working set / 5.04 GB private at
 /// its peak while opening the trace (4.3 GB once open), measured on the trace-4 full load; rounded up.
 pub const WORKER_RAM_BYTES: u64 = 5 << 30;
@@ -1116,12 +1116,13 @@ mod tests {
         assert_eq!(choose_workers(4, Some(29 * G)), 4);
         assert_eq!(choose_workers(4, Some(27 * G)), 3);
         // the analysis's stall phase: its own process (already holding the trace) + what the rule fits, ≤ 4 in all
-        assert_eq!(analysis_stall_workers(None), 4);
+        // one ngfx-mcp process at a time: the analysis samples stalls on its own connection, whatever the RAM
+        assert_eq!(MAX_NGFX_PROCESSES, 1);
+        assert_eq!(analysis_stall_workers(None), 1);
         assert_eq!(analysis_stall_workers(Some(2 * G)), 1, "no room: its own connection only");
         assert_eq!(analysis_stall_workers(Some(12 * G)), 1);
-        assert_eq!(analysis_stall_workers(Some(14 * G)), 2, "this dev box during the trace-4 run (≈ 13.4 GiB with one open)");
-        assert_eq!(analysis_stall_workers(Some(23 * G)), 4);
-        assert_eq!(analysis_stall_workers(Some(60 * G)), 4);
+        assert_eq!(analysis_stall_workers(Some(14 * G)), 1);
+        assert_eq!(analysis_stall_workers(Some(60 * G)), 1);
     }
 
     #[test]
