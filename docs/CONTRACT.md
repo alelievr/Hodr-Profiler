@@ -82,6 +82,31 @@ pass for your part; no `unwrap()` on data from the MCP or the store in non-test 
   metrics after that point, so collections go through `ingest::collect_verified`: on the dropped-samples warning it
   measures the coverage (`sample_timings` last row vs `trace_time_range`), deletes the file and recaptures with the
   limit × coverage × 0.85, failing after 3 captures rather than importing a trace with missing metrics.
+- ✱ **Refused PM buffer** (2026-12-06, RTX 5090, driver 621.47, Nsight 2026.4.1). The driver can refuse the 4 GiB
+  buffer, and the capture then fails once the target has connected. The ngfx CLI prints "TARGET ERROR: GPU Performance
+  Counters unavailable. Please close any existing GPU profiling sessions, or enable access to GPU performance
+  counters." (an NVIDIA forum report shows `NV_ERR_NO_MEMORY` from `NVB0CC_CTRL_CMD_INTERNAL_ALLOC_PMA_STREAM` behind
+  it). Through ngfx-mcp, `launch_session` fails after ≈ 26 s with the tool error `error_code:
+  "gpu_trace_session_target_failed"`, "Periodic sampler: GPU BeginSession failed status=NVPA_STATUS_ERROR". It depends
+  on the app: on the same machine within minutes, the DoF benchmark (Vulkan, 1080p) was refused 4294.9 MB and captured at
+  2160 MB, while Nsight's vk_order_independent_transparency sample captured at 4294.9 MB. With the ngfx CLI, the
+  benchmark failed at 4294.9 MB on every attempt across two reboots and a driver reinstall, and captured at 2400 MB
+  (16000 MB/s × 150 ms) and 600 MB (2000 MB/s × 300 ms). Why 4 GiB worked for it until 2026-12-04 is unknown.
+  `collect` therefore takes the buffer size in MB (`duration_ms` = size / bandwidth, rounded up, 30–10000), and
+  `collect_verified` tries `PM_BUFFER_STEPS_MB` in turn (4295, 2147, 1074 MB: 4295, 2160 and 1088 MB at 16000 MB/s)
+  while the launch fails that way (or carries "GPU Performance Counters unavailable"), each retry on a fresh ngfx-mcp
+  (`McpCall::restart`: the process crashed with 0xc0000005 on the launch after a failed one). The accepted size is
+  remembered for the rest of the process, so later collections start there; a capture below 4 GiB gets a collect
+  note with its size and the GPU time it holds. When every size fails, the error names the causes: the driver refusing
+  even the smallest buffer, another GPU profiling session holding the counters, or restricted counter access (NVIDIA
+  Control Panel, Developer, Manage GPU Performance Counters). The dropped-samples recaptures use the accepted size; a
+  refused launch is not one of their 3 captures.
+- ✱ **Debug layers under ngfx-mcp**: launched by `launch_session`, the DoF benchmark with `--profiling-debug` (Vulkan
+  validation layer on) crashes in `vulkan-1.dll` (0xc0000409) within 4 s, at any buffer size, with the console hidden
+  or not; ngfx-mcp then answers `gpu_trace_session_connection_failed` ("Timed out connecting to the GPU Trace target.",
+  or "Failed to connect to the GPU Trace target. Last TPS connection result: GenericFailure") after its 60 s
+  `connection_timeout_ms`. The ngfx CLI captures the same command line. Not a buffer failure: no
+  smaller-buffer retry.
 - Actions: `get_timeline_events query=queue_ranges kind=actions` → `{action_index, name "vkCmdDispatch (15)",
   time_range {start_ns,end_ns,duration_ns}, raw_time_range, batch_count, in_frame_index}`.
 - Frames: `get_timeline_structure query=frames`. Headless apps (no present) have none → detect frames by the
@@ -99,8 +124,9 @@ pass for your part; no `unwrap()` on data from the MCP or the store in non-test 
 - Live collect: `gpu_trace.launch_session` with `mode: "collect"`, `executable`, `arguments`, `working_dir`,
   `output_dir`, `output_file`, `trace_configuration: {architectures:[{architecture:"Blackwell GB20x",
   real_time_shader_profiler:true, pm_bandwidth_limit, allocated_hes_buffer_memory_kb:10000}], trigger:{type,
-  frame|submit|delay_ms}, limit_frames|limit_submits, duration_ms ≤ 10000}`. Returns `path`, `warnings`,
-  effective `trace_configuration`. Takes 40–60 s. `real_time_shader_profiler` is forced on by the metric set.
+  frame|submit|delay_ms}, limit_frames|limit_submits, duration_ms 30–10000}`. `duration_ms` is the PM buffer size over
+  the bandwidth ("Refused PM buffer" above). Returns `path`, `warnings`, effective `trace_configuration`. Takes
+  40–60 s. `real_time_shader_profiler` is forced on by the metric set.
 - Never collect at 32000 MB/s (unstable). Presets: timing = 4000, metrics = 16000, shader profiling = 16000 + every
   shader-profiling option ("Shader profiling preset" below).
 - ✱ **No bulk path for samples** (checked 2026-11-20, docs/ALL_METRICS.md "Bulk paths checked").
@@ -187,7 +213,10 @@ Stats in SQL (`quantile_cont`, `stddev_pop`); `cv = stddev/mean`. Frame range is
 pub struct Progress<'a>(pub &'a mut dyn FnMut(&str /*phase*/, u64 /*done*/, u64 /*total*/, &str /*msg*/));
 pub fn import_trace(mcp: &mut dyn McpCall, store: &mut Store, path: &str, opts: &ImportOptions,
                     progress: &mut dyn FnMut(&str, u64, u64, &str), cancel: &AtomicBool) -> Result<TraceId>;
-pub fn collect(mcp: &mut dyn McpCall, req: &CollectRequest, output_dir: &Path) -> Result<CollectOutcome>; // path + warnings
+pub fn collect(mcp: &mut dyn McpCall, req: &CollectRequest, pm_buffer_mb: u32, output_dir: &Path,
+               progress: &mut dyn FnMut(&str, u64, u64, &str), cancel: &AtomicBool) -> Result<CollectOutcome>; // path + warnings
+pub fn collect_verified(mcp: &mut dyn McpCall, req: &CollectRequest, output_dir: &Path,
+                        progress: &mut dyn FnMut(&str, u64, u64, &str), cancel: &AtomicBool) -> Result<CollectOutcome>; // + notes
 ```
 Steps: open → settings/notifications/devices → frames, queues, context ranges → actions (paged) and markers
 per queue → frames (api or period) → pass keys → metric catalog → series for selected metrics → per-action

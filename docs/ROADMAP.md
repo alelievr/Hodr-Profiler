@@ -87,6 +87,14 @@ Decisions behind each item are in the linked docs; numbers come from measurement
 
 ## Done (uncommitted)
 
+- **Refused PM buffer fallback** (2026-12-06, owner ask: captures failed with "GPU Performance Counters unavailable"
+  because every collection asked for the 4 GiB PM buffer). `collect` takes the buffer size; `collect_verified` retries a
+  launch the driver refuses ("Periodic sampler: GPU BeginSession failed") with 2 then 1 GiB on a fresh ngfx-mcp
+  (`McpCall::restart`), remembers the accepted size for the process, notes it on the trace with the GPU time it holds,
+  and names the causes when every size fails. mem-calibration follows. docs/CONTRACT.md "Refused PM buffer". Live
+  check: DoF benchmark, submit 21, 30 submits, 4295 MB refused, 2160 MB captured with metrics over the whole trace
+  (without `--profiling-debug`, which crashes the app under ngfx-mcp: "Debug layers under ngfx-mcp").
+
 - **MCP capture and job tools** (2026-12-03, user ask: "Add missing features for the MCP (capture, etc.)"; 37 tools).
   The MCP could only read traces imported in the UI. Added `collect_trace`, `import_trace`, `analyze_trace`,
   `estimate_analysis`, `load_metrics`, `job_status`, `cancel_job` (through the running app's job runner,

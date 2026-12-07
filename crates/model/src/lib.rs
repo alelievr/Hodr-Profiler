@@ -498,7 +498,8 @@ pub enum CollectPreset {
     /// 4000 MB/s, 24 µs samples: timings within noise of an unprofiled run.
     Timing,
     /// 16000 MB/s, 6 µs samples: best stable metric resolution, < 1% frame overhead. The 4 GiB PM buffer
-    /// then holds only ~0.27–0.34 s of GPU time; `ingest::collect_verified` shortens the capture if it overflows.
+    /// then holds only ~0.27–0.34 s of GPU time (half or a quarter of that when the driver refuses 4 GiB and
+    /// `ingest::collect_verified` falls back to a smaller buffer); it shortens the capture if the buffer overflows.
     Metrics,
     /// Every documented shader-profiling option on: the Metrics bandwidth, the most PC samples per PM interval per SM
     /// (`SHADER_PROFILING_PC_SAMPLES`: warp sampling every 512 cycles, 4x the default's samples) and the per-line SASS

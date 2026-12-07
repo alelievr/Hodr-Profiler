@@ -65,17 +65,31 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub trait McpCall {
     /// Call `tool` with `args`; returns `structuredContent` (or the JSON parsed from the text content).
     fn call(&mut self, tool: &str, args: Value) -> Result<Value>;
+
+    /// Replace the server process with a fresh one: ngfx-mcp crashed on the `launch_session` after a failed one
+    /// (measured 2026-12-06, Nsight 2026.4.1). Clients without a process do nothing.
+    fn restart(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<T: McpCall + ?Sized> McpCall for &mut T {
     fn call(&mut self, tool: &str, args: Value) -> Result<Value> {
         (**self).call(tool, args)
     }
+
+    fn restart(&mut self) -> Result<()> {
+        (**self).restart()
+    }
 }
 
 impl<T: McpCall + ?Sized> McpCall for Box<T> {
     fn call(&mut self, tool: &str, args: Value) -> Result<Value> {
         (**self).call(tool, args)
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        (**self).restart()
     }
 }
 

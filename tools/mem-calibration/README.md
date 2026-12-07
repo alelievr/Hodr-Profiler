@@ -65,10 +65,14 @@ For each capture round and each group:
 2. **Capture**: `gpu_trace.launch_session` (collect) runs `memcal run --group <g>` with the real-capture
    settings: Blackwell GB20x, `real_time_shader_profiler: true`, `pm_bandwidth_limit: 16000`,
    `allocated_hes_buffer_memory_kb: 10000`, metric set default (Top-Level Triage), trigger
-   `submit 64`, `limit_submits = rounds + 1`, `duration_ms 10000`. The workload builds its data and
+   `submit 64`, `limit_submits = rounds + 1`, `duration_ms 269` (the 4 GiB PM buffer). The workload builds its data and
    calibrates its iteration counts first (not captured), pads to exactly 64 submits, then submits one
    command buffer per round (+ one END submit). Captures are 50-160 ms of GPU time, far below the
-   ~0.27 s the 4 GiB PM buffer holds at 16000 MB/s.
+   ~0.27 s the 4 GiB PM buffer holds at 16000 MB/s. When the driver refuses the 4 GiB buffer (the launch
+   fails with "Periodic sampler: GPU BeginSession failed", docs/CONTRACT.md "Refused PM buffer"), the run is
+   retried with 2160 then 1088 MB without counting as an attempt, and the session keeps the accepted size
+   (`settings.pm_buffer_mb` in `session.json`). 2160 MB holds about 0.17 s; at 1088 MB the longest captures
+   drop samples and are rejected by the capture checks.
 3. **Extraction** (`*.extract.json`): settings tables, notifications, devices, context ranges (foreign
    processes), PM sample coverage, and for every measured dispatch (matched through its debug label
    `M|<case>|r<round>` to exactly one action) the value of ~50 metrics (all sub-metrics) via

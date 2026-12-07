@@ -67,6 +67,11 @@ impl McpCall for CountedMcp {
     fn call(&mut self, tool: &str, args: serde_json::Value) -> ngfx_client::Result<serde_json::Value> {
         self.inner.call(tool, args)
     }
+
+    /// The fresh process takes the old one's slot (it is killed first).
+    fn restart(&mut self) -> ngfx_client::Result<()> {
+        self.inner.restart()
+    }
 }
 
 impl JobMcp for CountedMcp {

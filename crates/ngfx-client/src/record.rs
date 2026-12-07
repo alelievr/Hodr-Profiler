@@ -180,6 +180,10 @@ impl<T: McpCall> McpCall for Recorder<T> {
         self.calls += 1;
         r
     }
+
+    fn restart(&mut self) -> Result<()> {
+        self.inner.restart()
+    }
 }
 
 /// Normalise call arguments for matching: every string value (at any depth) of a key in

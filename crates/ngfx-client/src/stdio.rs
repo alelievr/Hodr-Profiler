@@ -299,15 +299,33 @@ impl McpCall for StdioClient {
         let result = self.call_raw(tool, args)?;
         extract_payload(&result)
     }
+
+    /// Kill the server, then spawn the same executable with the same timeout and cancel flag (never two processes).
+    fn restart(&mut self) -> Result<()> {
+        self.stop();
+        let mut fresh = Self::spawn(Some(&self.exe))?;
+        fresh.timeout_ms = self.timeout_ms;
+        fresh.cancel = self.cancel.take();
+        *self = fresh;
+        log::info!("ngfx-mcp: restarted {}", self.exe.display());
+        Ok(())
+    }
 }
 
-impl Drop for StdioClient {
-    fn drop(&mut self) {
+impl StdioClient {
+    /// Close stdin and kill the server process.
+    fn stop(&mut self) {
         if let Ok(mut s) = self.stdin.lock() {
             s.take(); // close stdin
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for StdioClient {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

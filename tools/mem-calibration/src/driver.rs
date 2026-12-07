@@ -29,6 +29,21 @@ pub const PM_BANDWIDTH: u32 = 16000;
 pub const HES_KB: u32 = 10000;
 pub const ARCH: &str = "Blackwell GB20x";
 pub const PRE_SUBMITS: u32 = 64;
+/// PM buffer sizes (MB) tried in turn while the driver refuses the buffer (Nsight's 4 GiB cap, then 2 and 1 GiB), as
+/// `ingest::collect` does: a refused buffer ends the launch with `REFUSED_BUFFER_ERRORS` (docs/CONTRACT.md "Refused PM
+/// buffer"). The accepted size is kept for the rest of the session.
+pub const PM_BUFFER_STEPS_MB: [u32; 3] = [4295, 2147, 1074];
+const REFUSED_BUFFER_ERRORS: [&str; 2] = ["GPU BeginSession failed", "GPU Performance Counters unavailable"];
+
+/// `duration_ms` that sizes the PM buffer to `buffer_mb` at `PM_BANDWIDTH` (it does not stop the trace; schema 30-10000).
+fn pm_duration_ms(buffer_mb: u32) -> u32 {
+    (buffer_mb * 1000).div_ceil(PM_BANDWIDTH).clamp(30, 10_000)
+}
+
+/// PM buffer Nsight allocates for `buffer_mb` (MB): bandwidth x duration, at most its 4295 MB cap.
+fn allocated_buffer_mb(buffer_mb: u32) -> u32 {
+    (PM_BANDWIDTH * pm_duration_ms(buffer_mb) / 1000).min(4295)
+}
 
 /// Metrics read for every measured action (all sub-metrics). Names as in the Top-Level Triage catalog.
 pub const METRICS: &[&str] = &[
@@ -499,7 +514,8 @@ pub fn calibrate(o: &CalibrateOptions) -> Result<()> {
         "ngfx_mcp": client.exe.to_string_lossy(),
         "settings": {"architecture": ARCH, "pm_bandwidth_limit": PM_BANDWIDTH, "allocated_hes_buffer_memory_kb": HES_KB,
                       "real_time_shader_profiler": true, "trigger": {"type": "submit", "submit": PRE_SUBMITS},
-                      "limit_submits": o.rounds + 1, "duration_ms": 10000, "rounds_per_capture": o.rounds, "captures_per_group": o.captures,
+                      "limit_submits": o.rounds + 1, "pm_buffer_mb": allocated_buffer_mb(PM_BUFFER_STEPS_MB[0]), "duration_ms": pm_duration_ms(PM_BUFFER_STEPS_MB[0]),
+                      "rounds_per_capture": o.rounds, "captures_per_group": o.captures,
                       "target_ms_per_dispatch": o.target_ms},
         "groups": o.groups,
         "rejected_runs": [],
@@ -518,6 +534,7 @@ pub fn calibrate(o: &CalibrateOptions) -> Result<()> {
     session_info["cuda_context"] = json!(cuda);
     std::fs::write(session.join("session.json"), serde_json::to_vec_pretty(&session_info)?)?;
 
+    let mut buffer_step = 0;
     for cap in 0..o.captures {
         for g in &o.groups {
             let mut attempt = 0;
@@ -567,13 +584,27 @@ pub fn calibrate(o: &CalibrateOptions) -> Result<()> {
                         "trace_configuration": {
                             "architectures": [{"architecture": ARCH, "real_time_shader_profiler": true, "pm_bandwidth_limit": PM_BANDWIDTH,
                                                "allocated_hes_buffer_memory_kb": HES_KB}],
-                            "trigger": {"type": "submit", "submit": PRE_SUBMITS}, "limit_submits": o.rounds + 1, "duration_ms": 10000
+                            "trigger": {"type": "submit", "submit": PRE_SUBMITS}, "limit_submits": o.rounds + 1,
+                            "duration_ms": pm_duration_ms(PM_BUFFER_STEPS_MB[buffer_step])
                         }
                     }),
                 );
                 let collect = match collect {
                     Ok(c) => c,
                     Err(e) => {
+                        let text = e.to_string();
+                        if REFUSED_BUFFER_ERRORS.iter().any(|r| text.contains(r)) && buffer_step + 1 < PM_BUFFER_STEPS_MB.len() {
+                            // A refused PM buffer is retried smaller without counting as an attempt.
+                            let (mb, next) = (allocated_buffer_mb(PM_BUFFER_STEPS_MB[buffer_step]), PM_BUFFER_STEPS_MB[buffer_step + 1]);
+                            buffer_step += 1;
+                            session_info["settings"]["pm_buffer_mb"] = json!(allocated_buffer_mb(next));
+                            session_info["settings"]["duration_ms"] = json!(pm_duration_ms(next));
+                            let next = allocated_buffer_mb(next);
+                            reject(&session, &mut session_info, &name, &format!("PM buffer of {mb} MB refused, retrying with {next} MB: {e}"), &pre)?;
+                            attempt -= 1;
+                            client = Client::spawn()?;
+                            continue;
+                        }
                         reject(&session, &mut session_info, &name, &format!("collect failed: {e}"), &pre)?;
                         client = Client::spawn()?;
                         continue;

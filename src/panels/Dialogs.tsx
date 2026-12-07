@@ -279,7 +279,7 @@ export function CollectDialog() {
             </label>
           ))}
         </div>
-        <span className="dim">32,000 MB/s is never used: unstable (some runs add ~7.5 µs to most passes without a warning). Collection takes 40–60 s.</span>
+        <span className="dim">32,000 MB/s is never used: unstable (some runs add ~7.5 µs to most passes without a warning). Collection takes 40–60 s, about 30 s more when the driver refuses the 4 GiB metric buffer (retried with 2 then 1 GiB, noted on the trace).</span>
       </fieldset>
       <ImportOptionsFields value={f.options} onChange={(options) => set({ options })} />
     </Modal>

@@ -234,7 +234,8 @@ pub struct CollectArgs {
     /// Frame index, submit count or delay in ms, by `trigger` (default 100).
     #[serde(default)]
     pub trigger_value: Option<u32>,
-    /// Frames to capture (presenting apps; default 3). The PM buffer holds ~0.3 s of GPU time at the metrics preset:
+    /// Frames to capture (presenting apps; default 3). The PM buffer holds ~0.3 s of GPU time at the metrics preset
+    /// (less when the driver refuses the 4 GiB buffer: the app retries with 2 then 1 GiB and notes it on the trace):
     /// an overflowing capture is retaken with fewer frames.
     #[serde(default)]
     pub limit_frames: Option<u32>,

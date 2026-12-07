@@ -544,7 +544,7 @@ impl Backend {
                 mcp.set_timeout_ms(COLLECT_TIMEOUT_MS);
                 let outcome = ingest::collect_verified(&mut *mcp, request, &out_dir, &mut report, cancel)
                     .map_err(|e| format!("Collection failed: {}", describe_ingest_error(&e)))?;
-                log::info!("job {}: collected {} (warnings: {:?})", job.id, outcome.path, outcome.warnings);
+                log::info!("job {}: collected {} (warnings: {:?}, notes: {:?})", job.id, outcome.path, outcome.warnings, outcome.notes);
                 check_cancel()?;
                 mcp.set_timeout_ms(IMPORT_TIMEOUT_MS);
                 let id = ingest::import_trace(&mut *mcp, &mut store, &outcome.path, options, &mut report, cancel)
