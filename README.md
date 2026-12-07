@@ -14,7 +14,14 @@ triage a trace with checked evidence and map shaders back to your source reposit
 - Windows with an NVIDIA GPU (the measured numbers in `docs/` are from an RTX 5090).
 - **Nsight Graphics ≥ 2026.4** with `ngfx-mcp.exe`, and driver ≥ 620. The newest installed Nsight is picked;
   set `NGFX_MCP_EXE` to override.
-- **Rust** (stable toolchain) and **Node.js** (with npm).
+- **Rust ≥ 1.90** (`rustup update stable`), MSVC target. Tauri 2.12 needs 1.90; an older toolchain stops
+  with a "requires rustc 1.90" error.
+- **Visual Studio Build Tools** with the "Desktop development with C++" workload (MSVC and a Windows SDK).
+  Tauri links with it and DuckDB's bundled C++ sources are compiled with it; the first build takes several
+  minutes.
+- **Node.js ≥ 22.18** (with npm). Vite 8 needs ≥ 22.12, and `npm test` runs `.ts` files directly, which needs
+  22.18. `npm install` refuses an older Node (`engine-strict` in `.npmrc`).
+- WebView2 runtime (shipped with Windows 11; on Windows 10 install it from Microsoft).
 - Optional, for the agent: the Claude Code CLI (`claude`), logged in.
 
 ## Build and run

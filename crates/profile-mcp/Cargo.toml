@@ -2,6 +2,7 @@
 name = "profile-mcp"
 description = "MCP server over the Hodr Profiler store: read-only trace analysis tools for Claude"
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [lib]
