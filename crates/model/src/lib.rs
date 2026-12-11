@@ -462,7 +462,8 @@ impl Default for ImportOptions {
     }
 }
 
-/// Metrics imported when `ImportOptions::metrics` is empty (names as in the Top-Level Triage catalog).
+/// Metrics imported when `ImportOptions::metrics` is empty (names as in the Top-Level Triage catalog). A default
+/// absent from a trace's catalog is skipped without a warning (the Thor GB10B names on a desktop GPU and the reverse).
 pub const DEFAULT_METRICS: &[&str] = &[
     "SM Throughput",
     "L1TEX Throughput",
@@ -471,6 +472,10 @@ pub const DEFAULT_METRICS: &[&str] = &[
     "CS Register Allocation (Sync)",
     "Pixel Register Allocation",
     "Active Thread Groups in SM (sync)",
+    "L2 Throughput",
+    "GPU Reads",
+    "GPU Writes",
+    "CS SM Warp Occupancy",
 ];
 
 /// Live collection request (`gpu_trace.launch_session`, mode collect).

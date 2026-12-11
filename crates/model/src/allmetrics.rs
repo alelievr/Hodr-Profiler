@@ -841,13 +841,14 @@ pub fn home_group(name: &str, full_id: &str) -> &'static str {
 pub const OVERVIEW: &[(&str, &str, bool, LaneScale, &[&str], &[&str])] = &[
     ("ov_units", "Unit throughput (% of peak)", false, LaneScale::None, &[], &[
         "SM Throughput", "L1TEX Throughput", "VidL2 Throughput", "VRAM Total Bandwidth", "PCIe Throughput",
+        "L2 Throughput", "GPU Reads", "GPU Writes",
     ]),
     ("ov_issue", "Issue (busy cycles)", false, LaneScale::Pipe, &[], &["SM Issue Stage Throughput"]),
     ("ov_stalls", "Main stalls (cycles)", false, LaneScale::Stall, &[], &[
         "Stalled on Long Scoreboard", "Stalled on Wait", "Stalled on Short Scoreboard", "Stalled on MIO Throttle", "Stalled on Selected",
     ]),
     ("ov_warps", "Warps by stage", true, LaneScale::None, &[], &[
-        "Vertex/Tess/Geometry Warps", "Pixel Warps", "Sync CS SM Warps", "Async CS SM Warps",
+        "Vertex/Tess/Geometry Warps", "Pixel Warps", "Sync CS SM Warps", "Async CS SM Warps", "CS SM Warp Occupancy",
     ]),
     ("ov_bw", "Bandwidth", false, LaneScale::None, GBS, &["VRAM Total Bandwidth", "VidL2 Sectors", "L1TEX Tag-Stage Bandwidth"]),
     ("ov_gfx", "Graphics pipes (% of peak)", false, LaneScale::None, &[], &["Screen Pipe Throughput", "World Pipe Throughput", "CROP Throughput", "ZROP Throughput"]),

@@ -475,6 +475,7 @@ pub fn resolve_breakdown_metrics(catalog: &[Value]) -> (Vec<ResolvedMetric>, Vec
                 full_id,
             }),
             Some(_) => {}
+            None if model::THOR_ONLY_METRICS.contains(&bm.name) => {}
             None => missing.push(bm.name.to_string()),
         }
     }
@@ -2599,7 +2600,7 @@ mod tests {
         ];
         let (r, missing) = resolve_breakdown_metrics(&cat);
         assert_eq!(r.len(), 3);
-        assert_eq!(missing.len(), model::BREAKDOWN_METRICS.len() - 3);
+        assert_eq!(missing.len(), model::BREAKDOWN_METRICS.len() - 3 - model::THOR_ONLY_METRICS.len());
         let un = r.iter().find(|m| m.name == "Unallocated Warps in Active SMs").unwrap();
         assert_eq!((un.key.metric_index, un.unit.as_str(), un.group.as_str()), (184, "Avg Warps", "occupancy"));
         assert!(un.full_id.starts_with("Top_Level_Triage."));

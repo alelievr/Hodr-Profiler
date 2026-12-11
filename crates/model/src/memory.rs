@@ -1478,7 +1478,9 @@ pub fn analyze_memory(inp: &MemInput, cal: Result<&MemCalibration, String>, sm_c
         "Active = PM samples (≈ {:.1} µs) where the unit's limiting counter is ≥ {ACTIVE_PCT}% of Nsight's peak; throughput while active averages each sample, so bursts shorter than a sample read lower than they were.",
         inp.samples.first().map_or(6.1, |s| (s.1 - s.0) / 1000.0)
     ));
-    let verdict = verdict_line(&units, &latency, cal.is_some());
+    // an empty column = not in the catalog (Jetson Thor: no L1TEX / VidL2 / VRAM counters, see model::THOR_ONLY_METRICS)
+    let no_counters = scope.pending == 0 && [L1_THR, L2_THR, VRAM_PCT].iter().all(|&slot| inp.cols.get(slot).is_none_or(|c| c.is_empty()));
+    let verdict = verdict_line(&units, &latency, cal.is_some(), no_counters);
     MemoryAnalysis {
         scope,
         calibration: cal.map(calibration_ref),
@@ -2055,7 +2057,7 @@ fn patterns(inp: &MemInput, cal: Option<&MemCalibration>, ratios: (f64, f64), un
     out
 }
 
-fn verdict_line(units: &[MemUnit], latency: &[LatencyPath], calibrated: bool) -> String {
+fn verdict_line(units: &[MemUnit], latency: &[LatencyPath], calibrated: bool, no_counters: bool) -> String {
     let active: Vec<&MemUnit> = units.iter().filter(|u| matches!(u.verdict.as_str(), "full_speed" | "bursts" | "below" | "far_below")).collect();
     let full: Vec<String> = active.iter().filter(|u| u.verdict == "full_speed").map(|u| format!("{} {:.0}%", u.label, u.pct_of_achievable.unwrap_or(0.0))).collect();
     let mut parts = Vec::new();
@@ -2067,6 +2069,8 @@ fn verdict_line(units: &[MemUnit], latency: &[LatencyPath], calibrated: bool) ->
             b.label,
             b.pct_of_achievable.unwrap_or(0.0)
         ));
+    } else if no_counters {
+        parts.push("No L1TEX / L2 / VRAM unit counters in this GPU's metric set".into());
     } else if active.is_empty() {
         parts.push("Memory units idle".into());
     }

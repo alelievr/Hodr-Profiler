@@ -35,6 +35,16 @@ npm run tauri build    # release build -> target\release\hodr-profiler.exe
 The MCP stdio binary for use from a terminal: `cargo build -p profile-mcp --release` →
 `target\release\hodr-profiler-mcp.exe` (see docs/AGENT.md).
 
+## Remote Linux targets (Jetson AGX Thor)
+
+The Windows Nsight install has no Linux target, so a remote app is captured with the target's own Nsight Graphics
+(Linux arm64 .deb) and imported here: `python tools\remote-collect\remote_collect.py --host user@thor --exe ... --trigger
+submit --trigger-value 300 --limit-submits 10` runs `ngfx` over SSH with the Collect dialog's settings, copies the trace
+to the app's traces folder and imports it through the running app (or `--store <file>`). Target setup and options: the
+script's help. Thor GB10B has its own metric set (116 metrics): no GPC clock counter (stalls stay in warps, not
+cycles), no L1TEX / VidL2 / VRAM metrics (its L2 is "L2 Throughput", DRAM is the SoC memory controller's "GPU Reads" /
+"GPU Writes", % of peak), and no register / shared memory allocation metrics, so the memory analysis has no data.
+
 ## Tests
 
 ```powershell

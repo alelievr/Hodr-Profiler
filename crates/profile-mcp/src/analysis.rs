@@ -373,6 +373,9 @@ fn pipe_json(p: &model::PipeCycles) -> Value {
 /// How the cycles are derived, for the tool outputs.
 pub const CYCLES_HOW: &str = "stall cycles of reason R = PM 'Stalled on R' (average warps per SM in that state per cycle) x SM-cycles elapsed (duration x SM clock 'GPC Frequency', MHz = cycles/us) x SM count; each stalled warp counts once per cycle (warp-cycles). The 19 states sum to resident warps x elapsed SM-cycles. 'Stalled on Selected' = issuing (not a stall); 'Not Selected' = eligible but another warp issued (not a latency stall). Pipe busy cycles = % of peak / 100 x elapsed SM-cycles ('issued' = instructions issued at the pipe's peak rate; 'active' = counted busy cycles). Pipes overlap: never add them; Issue is the shared limit. SM Throughput is the busiest SM unit's % of peak, not a pipe sum. Unit 'cycles per SM' = unknown GPU (no SM count).";
 
+/// "CS Warp Can't Launch - Register Limited" (% of cycles) from which registers count as the occupancy limiter.
+const REG_WAIT_PCT: f64 = 10.0;
+
 /// Throughput-style metrics ("% of peak") among the breakdown + default metrics, by name.
 const THROUGHPUT_UNITS: &[&str] = &[
     "SM Throughput",
@@ -389,6 +392,10 @@ const THROUGHPUT_UNITS: &[&str] = &[
     "L1TEX Texture Data-Stage Throughput",
     "VidL2 Throughput",
     "VRAM Total Bandwidth",
+    // Thor GB10B: its L2, and the memory controller's DRAM throughput from the GPU
+    "L2 Throughput",
+    "GPU Reads",
+    "GPU Writes",
 ];
 
 /// The highest "% of peak" unit of a pass: (name, median %). Used for the verdict and the headroom cap.
@@ -683,8 +690,16 @@ pub fn pass_breakdown(conn: &Connection, trace: TraceId, pass_key: u32, frames: 
             "how": CYCLES_HOW,
         })
     } else {
-        json!({"available": false, "unit": pc.scale.cycle_unit,
-               "note": "no SM clock in this trace's analysis (analysed before 'GPC Frequency' was read): stall metrics are average warps per SM; re-run the analysis for cycle counts"})
+        let in_catalog = row(conn, "SELECT count(*) > 0 FROM metrics WHERE trace_id = ? AND name = ?", params![trace, model::CLOCK_METRIC], |r| {
+            r.get::<_, bool>(0)
+        })?
+        .unwrap_or(false);
+        let note = if in_catalog {
+            "no SM clock in this trace's analysis (analysed before 'GPC Frequency' was read): stall metrics are average warps per SM; re-run the analysis for cycle counts"
+        } else {
+            "no SM clock counter in this GPU's metric set ('GPC Frequency' is not in the catalog, e.g. Jetson Thor): stall metrics stay average warps per SM; compare reasons by pct_of_stalled_warps"
+        };
+        json!({"available": false, "unit": pc.scale.cycle_unit, "note": note})
     };
 
     // verdict: the top PM stall reason in cycles (Selected = issuing and Not Selected = eligible are not latency
@@ -905,7 +920,8 @@ pub fn occupancy_limiter(conn: &Connection, trace: TraceId, pass_key: u32, frame
     }
     let vtg = med("Vertex/Tess/Geometry Warps").map_or(0.0, |x| x.0);
     let ps = med("Pixel Warps").map_or(0.0, |x| x.0);
-    let cs = med("Sync CS SM Warps").map_or(0.0, |x| x.0);
+    // Thor GB10B has no per-queue warp counts: its "CS SM Warp Occupancy" counts the compute warps of both queues.
+    let cs = med("Sync CS SM Warps").or_else(|| med("CS SM Warp Occupancy")).map_or(0.0, |x| x.0);
     let unalloc = med("Unallocated Warps in Active SMs").map(|x| x.0);
     let active = vtg + ps + cs;
     let stage = if cs >= vtg.max(ps) { "compute" } else if ps >= vtg { "pixel" } else { "vertex/tess/geometry" };
@@ -965,6 +981,10 @@ pub fn occupancy_limiter(conn: &Connection, trace: TraceId, pass_key: u32, frame
         });
     }
 
+    // Thor GB10B has no register / shared memory allocation metrics, only the share of cycles a compute warp launch
+    // waited for registers: a launch that waits that often means registers cap the resident warps.
+    let reg_wait = (regs <= 0.0).then(|| med("CS Warp Can't Launch - Register Limited").map(|x| x.0)).flatten().filter(|p| *p >= REG_WAIT_PCT);
+
     // Verdict: the resource implying the fewest warps is the theoretical limiter; achieved warps far
     // below it mean work supply, not a resource, caps occupancy.
     let cap = capacity.unwrap_or(0.0);
@@ -1003,6 +1023,17 @@ pub fn occupancy_limiter(conn: &Connection, trace: TraceId, pass_key: u32, frame
                     (r.id.to_string(), "medium", format!("{} caps resident warps at ~{:.1} of {:.1} slots ({:.1} resident)", r.label, w, cap, active))
                 }
             }
+            _ if reg_wait.is_some() => (
+                "registers".into(),
+                "medium",
+                format!(
+                    "compute warp launches waited for free registers in {:.0}% of cycles with {:.1} of {:.1} warp slots used: the \
+                     register file caps resident warps (this GPU reports no register allocation, so the cap is not computed)",
+                    reg_wait.unwrap_or(0.0),
+                    active,
+                    cap
+                ),
+            ),
             _ => (
                 "inconclusive".into(),
                 "medium",

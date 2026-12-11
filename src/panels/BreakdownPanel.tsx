@@ -633,7 +633,7 @@ function Content({ b, lanes, memory, slice }: { b: PassBreakdown; lanes: Lanes; 
             <span className="bd-track stacked">
               {warps.map((m, i) => {
                 const v = med(m);
-                return v ? <span key={i} style={{ width: `${(v / WARPS_PER_SM) * 100}%`, background: lanes.get(WARP_METRICS[i])?.color }} title={`${labelOf(WARP_METRICS[i], lanes)}: ${v.toFixed(1)}`} /> : null;
+                return v ? <span key={i} style={{ width: `${(v / WARPS_PER_SM) * 100}%`, background: lanes.get(WARP_METRICS[i])?.color ?? lanes.get("Sync CS SM Warps")?.color }} title={`${labelOf(WARP_METRICS[i], lanes)}: ${v.toFixed(1)}`} /> : null;
               })}
               {med(unalloc) ? <span className="unalloc" style={{ width: `${Math.min(100, (med(unalloc)! / WARPS_PER_SM) * 100)}%` }} title={`Unallocated: ${med(unalloc)!.toFixed(1)}`} /> : null}
             </span>
@@ -643,7 +643,7 @@ function Content({ b, lanes, memory, slice }: { b: PassBreakdown; lanes: Lanes; 
             <StatBar key={WARP_METRICS[i]} m={m} lanes={lanes} max={WARPS_PER_SM} />
           ))}
           <StatBar m={unalloc} lanes={lanes} max={WARPS_PER_SM} />
-          {["Pixel Register Allocation", "VTG Register Allocation", "CS Register Allocation (Sync)", "Shared Mem CLQ0 Allocated", "Active Thread Groups in SM (sync)"].map((n) => (
+          {["Pixel Register Allocation", "VTG Register Allocation", "CS Register Allocation (Sync)", "Shared Mem CLQ0 Allocated", "Active Thread Groups in SM (sync)", "CS Warp Can't Launch - Register Limited"].map((n) => (
             <StatBar key={n} m={g(n)} lanes={lanes} />
           ))}
         </Section>

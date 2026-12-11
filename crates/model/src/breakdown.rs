@@ -81,7 +81,7 @@ pub fn is_ratio_metric(name: &str) -> bool {
 /// Metrics the analyze job reads per action (and as series inside the analysis window). Names as in the
 /// Top-Level Triage catalog; each resolves to the first sub-metric of the matching catalog entry
 /// (preferring the `Top_Level_Triage.` / `GPUTrace.` variant when a name repeats). Missing names are
-/// skipped (older architectures have fewer metrics).
+/// skipped (older architectures have fewer metrics; Thor GB10B has its own names: `THOR_ONLY_METRICS`).
 pub const BREAKDOWN_METRICS: &[BreakdownMetric] = &[
     // pipes: % of peak sustained issue rate
     bm("SM Issue Stage Throughput", "pipes"),
@@ -150,6 +150,15 @@ pub const BREAKDOWN_METRICS: &[BreakdownMetric] = &[
     bm("SM Bandwidth to Surface Memory", "memory"),
     ratio("SM Inst. Latency per Local/Global Read", "memory"),
     ratio("SM Inst. Latency per Texture/Surface Read", "memory"),
+    // memory, Thor GB10B (integrated GPU): one L2 ("L2", not VidL2 / SysL2) and no VRAM; DRAM is the SoC's
+    // LPDDR5X behind the memory controller, whose throughput is split by source (GPU, CPU, SoC peripherals),
+    // % of the controller's peak
+    bm("L2 Throughput", "memory"),
+    ratio("L2 Sector Hit-Rate", "memory"),
+    ratio("L2 Hit-Rate for L1TEX", "memory"),
+    bm("L2 Total from L1TEX", "memory"),
+    bm("GPU Reads", "memory"),
+    bm("GPU Writes", "memory"),
     // occupancy
     bm("Vertex/Tess/Geometry Warps", "occupancy"),
     bm("Pixel Warps", "occupancy"),
@@ -160,8 +169,24 @@ pub const BREAKDOWN_METRICS: &[BreakdownMetric] = &[
     bm("CS Register Allocation (Sync)", "occupancy"),
     bm("Shared Mem CLQ0 Allocated", "occupancy"),
     bm("Active Thread Groups in SM (sync)", "occupancy"),
+    // occupancy, Thor GB10B: compute warps of both queues, and the share of cycles a compute warp launch waited
+    // for registers (no register / shared memory allocation metrics)
+    bm("CS SM Warp Occupancy", "occupancy"),
+    bm("CS Warp Can't Launch - Register Limited", "occupancy"),
     // clock (no UI section): SM clock in cycles per µs, to convert stall warps into cycles
     bm(CLOCK_METRIC, CLOCK_GROUP),
+];
+
+/// Breakdown metrics only Thor GB10B's catalog has: a trace of another GPU lacks them without a warning.
+pub const THOR_ONLY_METRICS: &[&str] = &[
+    "L2 Throughput",
+    "L2 Sector Hit-Rate",
+    "L2 Hit-Rate for L1TEX",
+    "L2 Total from L1TEX",
+    "GPU Reads",
+    "GPU Writes",
+    "CS SM Warp Occupancy",
+    "CS Warp Can't Launch - Register Limited",
 ];
 
 // ------------------------------------------------------------------------------------------------
@@ -197,6 +222,8 @@ pub fn sm_count_for_gpu(name: &str) -> Option<u32> {
         ("RTX 3080", 68),
         ("RTX 3070 TI", 48),
         ("RTX 3070", 46),
+        // Jetson AGX Thor (Vulkan "NVIDIA Thor"): 20 SMs (CUDA multiProcessorCount, L4T R39.2)
+        ("THOR", 20),
     ];
     // normalise: upper case, single spaces, so "GeForce RTX 4080 Super" and "RTX  4080 SUPER" match
     let n = name.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
@@ -1422,7 +1449,7 @@ mod tests {
 
     #[test]
     fn breakdown_metrics_and_categories_are_consistent() {
-        assert_eq!(BREAKDOWN_METRICS.len(), 64);
+        assert_eq!(BREAKDOWN_METRICS.len(), 72);
         for d in MATH_PIPES {
             for n in [Some(d.metric), d.active, d.lanes].into_iter().flatten().chain(d.instructions.iter().map(|i| i.1)) {
                 assert!(breakdown_metric(n).is_some_and(|m| m.group == "pipes"), "{n}");
@@ -1448,7 +1475,8 @@ mod tests {
         }
         assert_eq!(category("stalls").map(|c| c.lanes.len()), Some(19));
         let ratios: Vec<&str> = BREAKDOWN_METRICS.iter().filter(|m| m.ratio).map(|m| m.name).collect();
-        assert_eq!(ratios.len(), 12, "{ratios:?}");
+        assert_eq!(ratios.len(), 14, "{ratios:?}");
+        assert!(THOR_ONLY_METRICS.iter().all(|n| breakdown_metric(n).is_some()), "{THOR_ONLY_METRICS:?}");
         assert!(is_ratio_metric("Threads Launched Per Warp") && is_ratio_metric("L1TEX Hit-Rate"));
         assert!(!is_ratio_metric("SM Throughput") && !is_ratio_metric("nope"));
         assert!(category("stallSamples").is_some_and(|c| c.lanes_from_stall_types));
@@ -1476,6 +1504,7 @@ mod tests {
         assert_eq!(sm_count_for_gpu("NVIDIA RTX 6000 Ada Generation"), Some(142));
         assert_eq!(sm_count_for_gpu("NVIDIA RTX PRO 6000 Blackwell Workstation Edition"), Some(188));
         // unknown parts, laptops (same names, fewer SMs) and look-alikes: unknown
+        assert_eq!(sm_count_for_gpu("NVIDIA Thor"), Some(20));
         assert_eq!(sm_count_for_gpu("NVIDIA GeForce RTX 2080 Ti"), None);
         assert_eq!(sm_count_for_gpu("NVIDIA GeForce RTX 4090 Laptop GPU"), None);
         assert_eq!(sm_count_for_gpu("NVIDIA GeForce RTX 50900"), None);

@@ -413,6 +413,8 @@ fn run_import(
     ctx.report("metrics", 0, 1, "Reading the metric catalog");
     let catalog = ctx.list(T_CATALOG, json!({ "query": "metrics" }), CATALOG_PAGE)?;
     let (infos, selected, missing) = select_metrics(&catalog, opts);
+    // the defaults cover several architectures' names: only metrics the user picked are reported missing
+    let missing = if opts.metrics.is_empty() { Vec::new() } else { missing };
     for m in missing {
         meta.warnings.push(format!("Metric \"{m}\" is not in this trace's catalog; skipped"));
     }

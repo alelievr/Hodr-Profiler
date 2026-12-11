@@ -113,8 +113,9 @@ export const STALL_CYCLES_NOTE =
   "elapsed SM-cycles and all 19 states (Issuing included) add up to the resident warps × elapsed SM-cycles. " +
   "Issuing (Selected) is the warp issuing an instruction; Not Selected is eligible but another warp issued (not a latency stall).";
 
-/** Shown when a trace was analysed before the SM clock was read. */
-export const NO_CLOCK_NOTE = "Values are average warps per SM: this analysis predates the SM clock read. Re-run the analysis for cycle counts.";
+/** Shown when a trace has no SM clock: analysed before the clock was read, or a GPU whose metric set has none (Jetson Thor). */
+export const NO_CLOCK_NOTE =
+  "Values are average warps per SM: no SM clock in this analysis. Re-run the analysis for cycle counts, unless the GPU's metric set has no clock counter (Jetson Thor).";
 
 export interface StallRow {
   name: string;
@@ -205,9 +206,16 @@ export const UNIT_METRICS = [
   "L1TEX Texture Data-Stage Throughput",
   "VidL2 Throughput",
   "VRAM Total Bandwidth",
+  "L2 Throughput",
+  "GPU Reads",
+  "GPU Writes",
 ];
-const MEMORY_UNITS = new Set(["L1TEX Throughput", "L1TEX LSU Data-Stage Throughput", "L1TEX Texture Data-Stage Throughput", "VidL2 Throughput", "VRAM Total Bandwidth"]);
-export const WARP_METRICS = ["Vertex/Tess/Geometry Warps", "Pixel Warps", "Sync CS SM Warps"];
+const MEMORY_UNITS = new Set([
+  "L1TEX Throughput", "L1TEX LSU Data-Stage Throughput", "L1TEX Texture Data-Stage Throughput", "VidL2 Throughput", "VRAM Total Bandwidth",
+  "L2 Throughput", "GPU Reads", "GPU Writes",
+]);
+/** Thor GB10B has "CS SM Warp Occupancy" (both compute queues) instead of "Sync CS SM Warps": at most one is present. */
+export const WARP_METRICS = ["Vertex/Tess/Geometry Warps", "Pixel Warps", "Sync CS SM Warps", "CS SM Warp Occupancy"];
 export const WARPS_PER_SM = 48;
 
 /** A unit at or above this % of peak makes the pass throughput bound. */
