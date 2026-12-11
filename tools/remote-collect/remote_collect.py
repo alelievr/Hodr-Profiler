@@ -99,7 +99,9 @@ def ngfx_command(a, ngfx, sudo):
             '--pm-bandwidth-limit', str(bandwidth), '--allocated-hes-buffer-memory-kb', str(HES_BUFFER_KB),
             '--set-gpu-clocks', a.gpu_clocks]
     if pc_samples:
-        args += ['--pc-samples-per-pm-interval-per-sm', str(pc_samples)]
+        # Shader profiling preset, as the app's collect sends it: the most PC samples and the per-line SASS counters
+        # (executed instructions, active threads per line).
+        args += ['--pc-samples-per-pm-interval-per-sm', str(pc_samples), '--per-line-active-threads-per-warp', 'true']
     if a.args:
         args += ['--args', a.args]
     # --platform is not passed: Qt takes it as its own -platform option. QT_QPA_PLATFORM=offscreen lets the CLI start
